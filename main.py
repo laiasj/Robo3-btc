@@ -207,7 +207,7 @@ class BtcDCAGridEngine:
         except Exception as exc:
             logger.debug("Falha ao consultar l2Book (%s): %s", self.cfg.symbol, exc)
             return self._fetch_secondary_price_only()   
-             def _fetch_secondary_price_only(self) -> Optional[Dict[str, float]]:
+            def _fetch_secondary_price_only(self) -> Optional[Dict[str, float]]:
         endpoints = [
             "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
             "https://rest.coincap.io/v3/assets/bitcoin",
