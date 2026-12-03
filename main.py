@@ -27,8 +27,8 @@ class BotConfig:
     use_live_price_feed: bool = True
     bankroll_usd: float = 300.0
     max_leverage: float = 4.0
-    min_order_notional: float = 10.0
-    slice_notional: float = 10.0
+    min_order_notional: float = 20.0
+    slice_notional: float = 20.0
     max_open_slices: int = 50
 
     # Parâmetros calibrados para maior volatilidade do BTC
@@ -49,7 +49,7 @@ class BotConfig:
     atr_period: int = 14
 
     fee_rate_per_side: float = 0.0009
-    min_net_profit_per_slice_usd: float = 0.02
+    min_net_profit_per_slice_usd: float = 0.04
 
     cooldown_seconds: int = 30
     max_cycle_drawdown_usd: float = 8.00
@@ -503,8 +503,8 @@ def _create_bot_config() -> BotConfig:
         use_live_price_feed=use_live_feed,
         bankroll_usd=float(os.getenv("BANKROLL_USD", "300.0")),
         max_leverage=float(os.getenv("MAX_LEVERAGE", "4.0")),
-        min_order_notional=float(os.getenv("MIN_ORDER_NOTIONAL", "10.0")),
-        slice_notional=float(os.getenv("SLICE_NOTIONAL", "10.00")),
+        min_order_notional=float(os.getenv("MIN_ORDER_NOTIONAL", "20.0")),
+        slice_notional=float(os.getenv("SLICE_NOTIONAL", "20.00")),
         max_open_slices=int(os.getenv("MAX_OPEN_SLICES", "50")),
         grid_step_pct=float(os.getenv("GRID_STEP_PCT", "0.008")),
         take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.030")),
@@ -513,7 +513,7 @@ def _create_bot_config() -> BotConfig:
         entry_score_max=float(os.getenv("ENTRY_SCORE_MAX", "100.0")),
         require_score_for_entry=os.getenv("REQUIRE_SCORE_FOR_ENTRY", "true").strip().lower() in ("1", "true", "yes", "on"),
         fee_rate_per_side=float(os.getenv("FEE_RATE_PER_SIDE", "0.0009")),
-        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.02")),
+        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.04")),
         cooldown_seconds=5 if fast_test else int(os.getenv("COOLDOWN_SECONDS", "30")),
         max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "8.00")),
         loop_sleep_seconds=1 if fast_test else int(os.getenv("LOOP_SLEEP_SECONDS", "5")),
