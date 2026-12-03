@@ -206,17 +206,39 @@ class BtcDCAGridEngine:
             }
         except Exception as exc:
             logger.debug("Falha ao consultar l2Book (%s): %s", self.cfg.symbol, exc)
-            return None
+            return self._fetch_secondary_price_only()   
+             def _fetch_secondary_price_only(self) -> Optional[Dict[str, float]]:
+        endpoints = [
+            "https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT",
+            "https://rest.coincap.io/v3/assets/bitcoin",
+        ]
+        for url in endpoints:
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
 
-    def fetch_simulated_price(self) -> float:
-        self._sim_step += 1
-        base_price = 90000.0
-        wave = math.sin(self._sim_step * 0.12) * 1800.0
-        ripple = math.cos(self._sim_step * 0.45) * 260.0
-        return round(base_price + wave + ripple, 4)
+                if "price" in payload:
+                    price = float(payload["price"])
+                else:
+                    price = float((payload.get("data") or {}).get("priceUsd", 0.0))
+
+                if price > 0:
+                    return {
+                        "price": round(price, 4),
+                        "spread_pct": 0.0,
+                    }
+            except Exception as exc:
+                logger.debug("Falha na leitura secundária (%s): %s", url, exc)
+
+        return None
 
     def _compute_composite_score(
-        self,
+        self,   
         ema_fast: Optional[float],
         ema_mid: Optional[float],
         bb_pct_b: Optional[float],
