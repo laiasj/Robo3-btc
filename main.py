@@ -11,11 +11,33 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
+try:
+    import fastapi.telemetry._asgi as _fastapi_telemetry_asgi  # type: ignore
+
+    _orig_get_logger = getattr(_fastapi_telemetry_asgi, "_logs", None)
+    if _orig_get_logger is not None and hasattr(_orig_get_logger, "get_logger"):
+        _raw_get_logger = _orig_get_logger.get_logger
+
+        def _safe_get_logger(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return _raw_get_logger(*args, **kwargs)
+            except TypeError:
+                if args:
+                    try:
+                        return _raw_get_logger(args[0])
+                    except Exception:
+                        pass
+                return logging.getLogger(str(args[0]) if args else "fastapi")
+
+        _orig_get_logger.get_logger = _safe_get_logger
+except Exception:
+    pass
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("BtcDCAGridBot")
+logger = logging.getLogger("BTCDCADGridBot")
 
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 
@@ -26,22 +48,19 @@ class BotConfig:
     dry_run: bool = True
     use_live_price_feed: bool = True
     bankroll_usd: float = 300.0
-    max_leverage: float = 4.0
-    min_order_notional: float = 20.0
+    max_leverage: float = 2.0
+    min_order_notional: float = 15.0
     slice_notional: float = 20.0
-    max_open_slices: int = 50
+    max_open_slices: int = 30
 
-    # Parâmetros calibrados para maior volatilidade do BTC
     grid_step_pct: float = 0.008
-    take_profit_pct: float = 0.030
+    take_profit_pct: float = 0.025
     early_exit_min_profit_pct: float = 0.008
 
-    # Faixa do índice composto (0 a 100; entrada liberada de 80 a 100)
-    entry_score_min: float = 80.0
+    entry_score_min: float = 75.0
     entry_score_max: float = 100.0
     require_score_for_entry: bool = True
 
-    # Indicadores técnicos
     ema_fast_period: int = 9
     ema_mid_period: int = 21
     bb_period: int = 20
@@ -49,10 +68,10 @@ class BotConfig:
     atr_period: int = 14
 
     fee_rate_per_side: float = 0.0009
-    min_net_profit_per_slice_usd: float = 0.04
+    min_net_profit_per_slice_usd: float = 0.02
 
     cooldown_seconds: int = 30
-    max_cycle_drawdown_usd: float = 8.00
+    max_cycle_drawdown_usd: float = 12.00
     loop_sleep_seconds: int = 5
     max_history_items: int = 200
     max_price_history: int = 250
@@ -150,7 +169,7 @@ def calc_atr_pct(values: List[float], period: int) -> Optional[float]:
     return round((atr / last_px) * 100.0, 4)
 
 
-class BtcDCAGridEngine:
+class BTCDCADGridEngine:
     def __init__(self, config: BotConfig):
         self.cfg = config
         self.state = BotState()
@@ -215,9 +234,9 @@ class BtcDCAGridEngine:
         elif self.state.last_anchor_price is not None:
             base_price = self.state.last_anchor_price
         else:
-            base_price = 52000.0
+            base_price = 50000.0
 
-        delta_pct = (math.sin(self._sim_step * 0.25) * 0.0015) + (math.cos(self._sim_step * 0.6) * 0.0005)
+        delta_pct = (math.sin(self._sim_step * 0.25) * 0.002) + (math.cos(self._sim_step * 0.6) * 0.001)
         return round(max(1.0, base_price * (1.0 + delta_pct)), 4)
 
     def _compute_composite_score(
@@ -231,18 +250,16 @@ class BtcDCAGridEngine:
         hist = self.state.price_history
         last_px = hist[-1]
 
-        # 1. Trend (0 a 35 pts)
         trend_score = 18.0
         if ema_fast is not None and ema_mid is not None and ema_mid > 0:
             diff_pct = ((last_px - ema_mid) / ema_mid) * 100.0
-            if ema_fast >= ema_mid and diff_pct >= -1.2:
+            if ema_fast >= ema_mid and diff_pct >= -1.5:
                 trend_score = 32.0
             elif abs(diff_pct) <= 2.0:
                 trend_score = 26.0
             else:
                 trend_score = 16.0
 
-        # 2. Momentum + Bollinger %B (0 a 25 pts)
         mom_score = 12.0
         if len(hist) >= 4:
             short_slope = (last_px - hist[-4]) / hist[-4] * 100.0
@@ -258,7 +275,6 @@ class BtcDCAGridEngine:
             else:
                 mom_score += 6.0
 
-        # 3. Flow / Spread (0 a 20 pts)
         if spread_pct is None:
             flow_score = 15.0
         elif spread_pct <= 0.02:
@@ -268,12 +284,11 @@ class BtcDCAGridEngine:
         else:
             flow_score = 10.0
 
-        # 4. Risk / ATR (0 a 20 pts — faixas mais amplas para BTC)
         if atr_pct is None:
             risk_score = 15.0
-        elif 0.01 <= atr_pct <= 0.80:
+        elif 0.01 <= atr_pct <= 1.20:
             risk_score = 20.0
-        elif atr_pct <= 1.40:
+        elif atr_pct <= 2.00:
             risk_score = 15.0
         else:
             risk_score = 9.0
@@ -502,30 +517,35 @@ def _create_bot_config() -> BotConfig:
         dry_run=os.getenv("DRY_RUN", "true").strip().lower() in ("1", "true", "yes", "on"),
         use_live_price_feed=use_live_feed,
         bankroll_usd=float(os.getenv("BANKROLL_USD", "300.0")),
-        max_leverage=float(os.getenv("MAX_LEVERAGE", "4.0")),
-        min_order_notional=float(os.getenv("MIN_ORDER_NOTIONAL", "20.0")),
-        slice_notional=float(os.getenv("SLICE_NOTIONAL", "20.00")),
-        max_open_slices=int(os.getenv("MAX_OPEN_SLICES", "50")),
+        max_leverage=float(os.getenv("MAX_LEVERAGE", "2.0")),
+        min_order_notional=float(os.getenv("MIN_ORDER_NOTIONAL", "15.0")),
+        slice_notional=float(os.getenv("SLICE_NOTIONAL", "20.0")),
+        max_open_slices=int(os.getenv("MAX_OPEN_SLICES", "30")),
         grid_step_pct=float(os.getenv("GRID_STEP_PCT", "0.008")),
-        take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.030")),
+        take_profit_pct=float(os.getenv("TAKE_PROFIT_PCT", "0.025")),
         early_exit_min_profit_pct=float(os.getenv("EARLY_EXIT_MIN_PROFIT_PCT", "0.008")),
-        entry_score_min=float(os.getenv("ENTRY_SCORE_MIN", "80.0")),
+        entry_score_min=float(os.getenv("ENTRY_SCORE_MIN", "75.0")),
         entry_score_max=float(os.getenv("ENTRY_SCORE_MAX", "100.0")),
         require_score_for_entry=os.getenv("REQUIRE_SCORE_FOR_ENTRY", "true").strip().lower() in ("1", "true", "yes", "on"),
         fee_rate_per_side=float(os.getenv("FEE_RATE_PER_SIDE", "0.0009")),
-        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.04")),
+        min_net_profit_per_slice_usd=float(os.getenv("MIN_NET_PROFIT_USD", "0.02")),
         cooldown_seconds=5 if fast_test else int(os.getenv("COOLDOWN_SECONDS", "30")),
-        max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "8.00")),
+        max_cycle_drawdown_usd=float(os.getenv("MAX_CYCLE_DRAWDOWN_USD", "12.00")),
         loop_sleep_seconds=1 if fast_test else int(os.getenv("LOOP_SLEEP_SECONDS", "5")),
         max_history_items=int(os.getenv("MAX_HISTORY_ITEMS", "200")),
         max_price_history=int(os.getenv("MAX_PRICE_HISTORY", "250")),
     )
 
 
-app = FastAPI(title="BTC DCA + Grid Bot", version="1.3.0")
+app = FastAPI(
+    title="Painel Robô Bitcoin",
+    version="1.3.0",
+    docs_url=None,
+    redoc_url=None,
+)
 
 config = _create_bot_config()
-engine = BtcDCAGridEngine(config)
+engine = BTCDCADGridEngine(config)
 
 _worker_lock = threading.Lock()
 _worker_thread: Optional[threading.Thread] = None
@@ -544,7 +564,7 @@ def ensure_engine_started() -> None:
         if _worker_thread is None or not _worker_thread.is_alive():
             _worker_thread = threading.Thread(
                 target=_background_loop,
-                name="BtcDCAGridWorker",
+                name="BTCDCADGridWorker",
                 daemon=True,
             )
             _worker_thread.start()
@@ -621,7 +641,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Painel Robô Bitcoin — Índice 80–100 & DCA/Grid</title>
+  <title>Painel Robô Bitcoin — DCA/Grid</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -686,18 +706,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="container">
     <div class="header">
       <div>
-        <div class="title">Painel Robô Bitcoin — <span id="sym">BTC</span> (Índice 80–100)</div>
-        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">300.00</span> • Máx <span id="lev">4.0</span>x</div>
+        <div class="title">Painel Robô Bitcoin — <span id="sym">BTC</span></div>
+        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">300.00</span> • Máx <span id="lev">2.0</span>x</div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
-        <span id="zone-badge" class="badge zone-wait">FORA DA FAIXA 80–100</span>
+        <span id="zone-badge" class="badge zone-wait">FORA DA FAIXA</span>
         <span id="mode-badge" class="badge test">MODO TESTE (DRY_RUN)</span>
       </div>
     </div>
 
     <div class="section" id="score-box">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
-        <h2>Índice Composto de Entrada (Faixa Alvo: <span id="band-range">80–100</span>)</h2>
+        <h2>Índice Composto de Entrada (Faixa Alvo: <span id="band-range">75–100</span>)</h2>
         <div class="value" id="score-val">0.0 / 100</div>
       </div>
       <div class="bar-wrap">
@@ -725,8 +745,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
       <div class="card">
         <div class="label">Exposição / Fatias Abertas</div>
-        <div class="value" id="slices">0 / 50</div>
-        <div class="sub">Alocado: <span id="notional">$0.00 / $1200.00</span></div>
+        <div class="value" id="slices">0 / 30</div>
+        <div class="sub">Alocado: <span id="notional">$0.00 / $600.00</span></div>
       </div>
       <div class="card">
         <div class="label">Ciclos Executados</div>
@@ -806,11 +826,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const zoneBadge = document.getElementById('zone-badge');
         const scoreBox = document.getElementById('score-box');
         if (d.in_entry_band) {
-          zoneBadge.textContent = 'ZONA DE ENTRADA (80–100)';
+          zoneBadge.textContent = `ZONA DE ENTRADA (${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)})`;
           zoneBadge.className = 'badge zone-on';
           scoreBox.className = 'section highlight';
         } else {
-          zoneBadge.textContent = `ÍNDICE ${score.toFixed(0)} (ALVO 80–100)`;
+          zoneBadge.textContent = `ÍNDICE ${score.toFixed(0)} (ALVO ${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)})`;
           zoneBadge.className = 'badge zone-wait';
           scoreBox.className = 'section';
         }
