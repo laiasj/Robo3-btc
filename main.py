@@ -1,20 +1,27 @@
+import json
+import logging
+import math
 import os
 import re
-import time
-import logging
 import threading
-from collections import deque
-from typing import Dict, Any
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional
 
+from eth_account import Account
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from eth_account import Account
-from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
 from hyperliquid.utils import constants
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger("robo3-btc")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
+logger = logging.getLogger("BtcDCAGridBot")
+
+HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 
 def parse_float(env_name: str, default: float) -> float:
@@ -49,357 +56,947 @@ def parse_bool(env_name: str, default: bool) -> bool:
     return default
 
 
-# ==========================================
-# 1. CONFIGURAÇÕES DO ROBÔ 3 (BTC / HYPERLIQUID — MODO REAL)
-# ==========================================
-COIN = (os.getenv("HL_COIN") or "BTC").strip().strip("'").strip('"').upper() or "BTC"
-BANKROLL_USD = parse_float("BANKROLL_USD", 200.0)
-SLICE_NOTIONAL = parse_float("SLICE_NOTIONAL", 10.0)
-MIN_ORDER_NOTIONAL = parse_float("MIN_ORDER_NOTIONAL", 10.0)
-MAX_OPEN_SLICES = parse_int("MAX_OPEN_SLICES", 30)
-MAX_LEVERAGE = parse_float("MAX_LEVERAGE", 2.0)
-GRID_STEP_PCT = parse_float("GRID_STEP_PCT", 0.008)          # 0.80%
-PROFIT_DEFENSE_PCT = parse_float("PROFIT_DEFENSE_PCT", 0.008)
-FEE_RATE_PER_SIDE = parse_float("FEE_RATE_PER_SIDE", 0.00045)
-POLL_SECONDS = parse_float("POLL_SECONDS", 5.0)
+@dataclass
+class BotConfig:
+    symbol: str = "BTC"
+    dry_run: bool = False
+    use_live_price_feed: bool = True
+    bankroll_usd: float = 200.0
+    max_leverage: float = 2.0
+    min_order_notional: float = 10.0
+    slice_notional: float = 10.0
+    max_open_slices: int = 30
 
-DRY_RUN = parse_bool("DRY_RUN", False)
-HL_PRIVATE_KEY = (os.getenv("HL_API_PRIVATE_KEY") or "").strip().strip("'").strip('"')
-HL_ACCOUNT_ADDRESS = (os.getenv("HL_ACCOUNT_ADDRESS") or "").strip().strip("'").strip('"')
-HL_USE_TESTNET = parse_bool("HL_USE_TESTNET", False)
+    # Parâmetros do grid e defesa
+    grid_step_pct: float = 0.008
+    take_profit_pct: float = 0.030
+    early_exit_min_profit_pct: float = 0.008
 
-BASE_URL = constants.TESTNET_API_URL if HL_USE_TESTNET else constants.MAINNET_API_URL
+    # Faixa do índice composto (0 a 100; entrada liberada de 80 a 100)
+    entry_score_min: float = 80.0
+    entry_score_max: float = 100.0
+    require_score_for_entry: bool = True
 
-app = FastAPI(title="Robô 3 — Hyperliquid BTC")
+    # Indicadores técnicos
+    ema_fast_period: int = 9
+    ema_mid_period: int = 21
+    bb_period: int = 20
+    bb_std_mult: float = 2.0
+    atr_period: int = 14
 
-logs_history: deque = deque(maxlen=30)
-trades_history: deque = deque(maxlen=25)
+    fee_rate_per_side: float = 0.00045
+    min_net_profit_per_slice_usd: float = 0.02
 
-state: Dict[str, Any] = {
-    "coin": COIN,
-    "dry_run": DRY_RUN,
-    "bankroll_usd": BANKROLL_USD,
-    "slice_notional": SLICE_NOTIONAL,
-    "min_order_notional": MIN_ORDER_NOTIONAL,
-    "max_open_slices": MAX_OPEN_SLICES,
-    "max_leverage": MAX_LEVERAGE,
-    "grid_step_pct": GRID_STEP_PCT,
-    "profit_defense_pct": PROFIT_DEFENSE_PCT,
-    "open_slices": 0,
-    "avg_entry_price": None,
-    "anchor_price": None,
-    "last_mid_price": None,
-    "realized_pnl_gross": 0.0,
-    "total_fees_est": 0.0,
-    "cycles_completed": 0,
-    "orders_sent": 0,
-    "last_action": "Aguardando ciclo real",
-    "last_order_response": None,
-    "error": None,
-}
+    # Travas de proteção
+    cooldown_seconds: int = 30
+    max_cycle_drawdown_usd: float = 16.00
+    min_free_margin_usd: float = 100.00
+    loop_sleep_seconds: int = 5
+    max_history_items: int = 200
+    max_price_history: int = 250
+
+    # Credenciais Hyperliquid
+    hl_private_key: str = ""
+    hl_account_address: str = ""
+    hl_use_testnet: bool = False
 
 
-def push_log(msg: str) -> None:
-    stamp = time.strftime("%H:%M:%S")
-    logs_history.appendleft(f"[{stamp}] {msg}")
-    logger.info(msg)
+@dataclass
+class GridSlice:
+    slice_id: int
+    entry_price: float
+    notional_usd: float
+    size_coin: float
+    opened_at: float
+    peak_pnl_pct: float = 0.0
 
 
-def build_exchange_client() -> Exchange:
-    if not HL_PRIVATE_KEY or not HL_ACCOUNT_ADDRESS:
-        raise ValueError("Defina HL_API_PRIVATE_KEY e HL_ACCOUNT_ADDRESS nas variáveis de ambiente.")
-    wallet = Account.from_key(HL_PRIVATE_KEY)
-    return Exchange(wallet=wallet, base_url=BASE_URL, account_address=HL_ACCOUNT_ADDRESS)
-
-
-def get_mid_price(info: Info, coin: str) -> float:
-    mids = info.all_mids()
-    if coin not in mids:
-        raise RuntimeError(f"Ativo {coin} não encontrado em all_mids()")
-    return float(mids[coin])
-
-
-def place_order(exchange: Exchange | None, is_buy: bool, price: float, usd_notional: float) -> Dict[str, Any]:
-    notional = max(usd_notional, MIN_ORDER_NOTIONAL)
-    max_notional_by_leverage = BANKROLL_USD * MAX_LEVERAGE
-    max_notional_by_slices = MAX_OPEN_SLICES * SLICE_NOTIONAL
-    notional_cap = min(max_notional_by_leverage, max_notional_by_slices)
-
-    current_exposure = state["open_slices"] * SLICE_NOTIONAL
-    if is_buy and (current_exposure + notional > notional_cap + 1e-9):
-        return {"status": "skipped", "reason": "Teto de fatias/alavancagem atingido"}
-
-    raw_sz = notional / price
-    sz = round(raw_sz, 5)
-    if sz <= 0 or (sz * price) < MIN_ORDER_NOTIONAL:
-        return {"status": "skipped", "reason": "Tamanho abaixo do mínimo de $10"}
-
-    limit_px = round(price * (1.0015 if is_buy else 0.9985), 1)
-    fee_est = (sz * limit_px) * FEE_RATE_PER_SIDE
-    side_txt = "BUY" if is_buy else "SELL"
-
-    if DRY_RUN:
-        push_log(f"[DRY_RUN] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} (${notional:.2f})")
-        return {"status": "dry_run", "side": side_txt, "sz": sz, "px": limit_px, "fee_est": fee_est}
-
-    if exchange is None:
-        raise RuntimeError("Cliente Exchange não inicializado para modo real.")
-
-    order_result = exchange.order(
-        name=COIN,
-        is_buy=is_buy,
-        sz=sz,
-        limit_px=limit_px,
-        order_type={"limit": {"tif": "Ioc"}},
-        reduce_only=not is_buy,
+@dataclass
+class BotState:
+    cash_pnl_usd: float = 0.0
+    realized_fees_usd: float = 0.0
+    total_buys: int = 0
+    total_sells: int = 0
+    last_entry_ts: float = 0.0
+    last_anchor_price: Optional[float] = None
+    last_spread_pct: Optional[float] = None
+    last_block_reason: Optional[str] = None
+    composite_score: float = 0.0
+    score_breakdown: Dict[str, float] = field(
+        default_factory=lambda: {
+            "trend_35": 0.0,
+            "momentum_25": 0.0,
+            "flow_20": 0.0,
+            "risk_20": 0.0,
+        }
     )
-    push_log(f"[LIVE] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} -> {order_result}")
-    if isinstance(order_result, dict):
-        order_result.setdefault("fee_est", fee_est)
-    return order_result
+    last_indicators: Dict[str, Optional[float]] = field(
+        default_factory=lambda: {
+            "ema_fast": None,
+            "ema_mid": None,
+            "bb_percent_b": None,
+            "atr_pct": None,
+            "spread_pct": None,
+        }
+    )
+    slices: List[GridSlice] = field(default_factory=list)
+    price_history: List[float] = field(default_factory=list)
+    recent_events: List[str] = field(default_factory=list)
+
+    def record_price(self, price: float, max_prices: int = 250) -> None:
+        self.price_history.append(price)
+        if len(self.price_history) > max_prices:
+            del self.price_history[:-max_prices]
+
+    def record_event(self, msg: str, max_items: int = 200) -> None:
+        self.recent_events.append(msg)
+        if len(self.recent_events) > max_items:
+            del self.recent_events[:-max_items]
 
 
-def run_step(info: Info, exchange: Exchange | None) -> None:
-    mid = get_mid_price(info, COIN)
-    state["last_mid_price"] = mid
-    state["error"] = None
-
-    if state["anchor_price"] is None:
-        state["anchor_price"] = mid
-        push_log(f"Âncora inicial definida em ${mid:,.1f}")
-
-    anchor = state["anchor_price"]
-    drop_pct = (anchor - mid) / anchor
-    rise_pct = (mid - anchor) / anchor
-
-    if drop_pct >= GRID_STEP_PCT and state["open_slices"] < MAX_OPEN_SLICES:
-        res = place_order(exchange, is_buy=True, price=mid, usd_notional=SLICE_NOTIONAL)
-        state["last_order_response"] = res
-        if res.get("status") in ("dry_run", "ok") or "response" in res:
-            prev_slices = state["open_slices"]
-            prev_avg = state["avg_entry_price"] if state["avg_entry_price"] is not None else mid
-            new_slices = prev_slices + 1
-            state["avg_entry_price"] = ((prev_avg * prev_slices) + mid) / new_slices
-            state["open_slices"] = new_slices
-            state["anchor_price"] = mid
-            state["orders_sent"] += 1
-            state["total_fees_est"] += float(res.get("fee_est", SLICE_NOTIONAL * FEE_RATE_PER_SIDE))
-            state["last_action"] = f"BUY fatia #{new_slices} (${SLICE_NOTIONAL:.0f}) @ ${mid:,.1f}"
-            trades_history.appendleft({
-                "hora": time.strftime("%H:%M:%S"),
-                "lado": "BUY",
-                "preco": f"${mid:,.1f}",
-                "valor": f"${SLICE_NOTIONAL:.2f}",
-                "fatias": f"{new_slices}/{MAX_OPEN_SLICES}",
-                "status": "DRY_RUN" if DRY_RUN else "ORDEM_REAL",
-            })
-
-    elif rise_pct >= PROFIT_DEFENSE_PCT and state["open_slices"] > 0:
-        res = place_order(exchange, is_buy=False, price=mid, usd_notional=SLICE_NOTIONAL)
-        state["last_order_response"] = res
-        if res.get("status") in ("dry_run", "ok") or "response" in res:
-            avg_px = state["avg_entry_price"] if state["avg_entry_price"] is not None else mid
-            gross_diff = ((mid - avg_px) / avg_px) * SLICE_NOTIONAL
-            state["realized_pnl_gross"] += gross_diff
-            state["total_fees_est"] += float(res.get("fee_est", SLICE_NOTIONAL * FEE_RATE_PER_SIDE))
-            state["open_slices"] -= 1
-            state["cycles_completed"] += 1
-            state["orders_sent"] += 1
-            if state["open_slices"] == 0:
-                state["avg_entry_price"] = None
-            state["anchor_price"] = mid
-            state["last_action"] = f"SELL defesa @ ${mid:,.1f} (restam {state['open_slices']})"
-            trades_history.appendleft({
-                "hora": time.strftime("%H:%M:%S"),
-                "lado": "SELL",
-                "preco": f"${mid:,.1f}",
-                "valor": f"${SLICE_NOTIONAL:.2f}",
-                "fatias": f"{state['open_slices']}/{MAX_OPEN_SLICES}",
-                "status": "DRY_RUN" if DRY_RUN else "ORDEM_REAL",
-            })
+def calc_ema(values: List[float], period: int) -> Optional[float]:
+    if not values or period <= 0:
+        return None
+    if len(values) < period:
+        return round(sum(values) / len(values), 4)
+    k = 2.0 / (period + 1.0)
+    ema = values[0]
+    for v in values[1:]:
+        ema = v * k + ema * (1.0 - k)
+    return round(ema, 4)
 
 
-def calc_unrealized_pnl() -> float:
-    mid = state["last_mid_price"]
-    avg = state["avg_entry_price"]
-    slices = state["open_slices"]
-    if mid is None or avg is None or slices <= 0:
-        return 0.0
-    return ((mid - avg) / avg) * (slices * SLICE_NOTIONAL)
+def calc_bollinger_percent_b(values: List[float], period: int, std_mult: float) -> Optional[float]:
+    if len(values) < period:
+        return None
+    window = values[-period:]
+    mean = sum(window) / period
+    variance = sum((x - mean) ** 2 for x in window) / period
+    std = math.sqrt(variance)
+    if std == 0:
+        return 0.5
+    upper = mean + std_mult * std
+    lower = mean - std_mult * std
+    band_width = upper - lower
+    if band_width == 0:
+        return 0.5
+    return round((values[-1] - lower) / band_width, 4)
 
 
-@app.get("/", response_class=HTMLResponse)
-def painel() -> str:
-    modo_txt = "DRY_RUN (OFF)" if state["dry_run"] else "MODO REAL ATIVO"
-    modo_cor = "#f59e0b" if state["dry_run"] else "#22c55e"
-    exposicao_atual = state["open_slices"] * state["slice_notional"]
-    teto_exposicao = min(state["bankroll_usd"] * state["max_leverage"], state["max_open_slices"] * state["slice_notional"])
-    unrealized = calc_unrealized_pnl()
-    net_realized = state["realized_pnl_gross"] - state["total_fees_est"]
-    total_pnl = net_realized + unrealized
+def calc_atr_pct(values: List[float], period: int) -> Optional[float]:
+    if len(values) < 2:
+        return None
+    diffs = [abs(values[i] - values[i - 1]) for i in range(1, len(values))]
+    window = diffs[-period:] if len(diffs) >= period else diffs
+    atr = sum(window) / len(window)
+    last_px = values[-1]
+    if last_px <= 0:
+        return None
+    return round((atr / last_px) * 100.0, 4)
 
-    preco_txt = f"${state['last_mid_price']:,.1f}" if state["last_mid_price"] is not None else "—"
-    ancora_txt = f"${state['anchor_price']:,.1f}" if state["anchor_price"] is not None else "—"
-    medio_txt = f"${state['avg_entry_price']:,.1f}" if state["avg_entry_price"] is not None else "—"
 
-    rows_html = "".join(
-        f"<tr>"
-        f"<td>{t['hora']}</td>"
-        f"<td style='color:{'#38bdf8' if t['lado']=='BUY' else '#f472b6'};font-weight:700'>{t['lado']}</td>"
-        f"<td>{COIN}</td>"
-        f"<td>{t['valor']}</td>"
-        f"<td>{t['preco']}</td>"
-        f"<td>{t['fatias']}</td>"
-        f"<td>{t['status']}</td>"
-        f"</tr>"
-        for t in list(trades_history)
-    ) or "<tr><td colspan='7' style='color:#64748b;text-align:center;padding:14px'>Nenhuma operação real executada ainda</td></tr>"
+class BtcDCAGridEngine:
+    def __init__(self, config: BotConfig):
+        self.cfg = config
+        self.state = BotState()
+        self._next_slice_id = 1
+        self._sim_step = 0
+        self.exchange: Optional[Exchange] = None
 
-    logs_html = "<br>".join(list(logs_history)) if logs_history else "<span style='color:#64748b'>Aguardando eventos ao vivo...</span>"
+    @property
+    def max_notional_allowed(self) -> float:
+        return self.cfg.bankroll_usd * self.cfg.max_leverage
 
-    return f"""
-    <!DOCTYPE html>
-    <html lang="pt-BR">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <meta http-equiv="refresh" content="5">
-      <title>Robô 3 — Hyperliquid {COIN}</title>
-      <style>
-        * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: Inter, system-ui, -apple-system, sans-serif; }}
-        body {{ background: #070b12; color: #e2e8f0; padding: 18px; }}
-        .container {{ max-width: 1180px; margin: 0 auto; }}
-        .header {{ margin-bottom: 12px; }}
-        .header h1 {{ font-size: 22px; font-weight: 800; color: #f8fafc; }}
-        .subbar {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #94a3b8; margin-bottom: 14px; }}
-        .pill {{ padding: 4px 10px; border-radius: 6px; font-weight: 700; background: #0f172a; border: 1px solid {modo_cor}; color: {modo_cor}; }}
-        .strip {{ background: #0f172a; border: 1px solid #1e293b; border-left: 3px solid #22c55e; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #cbd5e1; margin-bottom: 14px; }}
-        .cards-5 {{ display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }}
-        .cards-4 {{ display: grid; grid-template-columns: repeat(4, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }}
-        @media (max-width: 900px) {{ .cards-5, .cards-4 {{ grid-template-columns: repeat(2, 1fr); }} }}
-        .card {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; }}
-        .card-lbl {{ font-size: 11px; color: #94a3b8; margin-bottom: 6px; }}
-        .card-val {{ font-size: 20px; font-weight: 800; color: #f8fafc; }}
-        .card-sub {{ font-size: 11px; color: #64748b; margin-top: 4px; }}
-        .section-title {{ font-size: 15px; font-weight: 700; color: #f1f5f9; margin: 14px 0 8px; }}
-        .table-wrap {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; overflow-x: auto; margin-bottom: 14px; }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
-        th {{ background: #111b2e; color: #94a3b8; font-weight: 700; text-align: left; padding: 10px; border-bottom: 1px solid #1e293b; }}
-        td {{ padding: 9px 10px; border-bottom: 1px solid #162033; color: #e2e8f0; }}
-        .log-box {{ background: #0b101b; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #cbd5e1; max-height: 200px; overflow-y: auto; line-height: 1.55; }}
-        .err {{ color: #f87171; }}
-        .ok {{ color: #4ade80; }}
-      </style>
-    </head>
-    <body>
-      <div class="container">
-        <div class="header">
-          <h1>⚡ Robô 3 — Hyperliquid {COIN} Grid (${state['bankroll_usd']:.0f} Banca · ${state['slice_notional']:.0f} Fatia)</h1>
-        </div>
-        <div class="subbar">
-          <div>Par: {COIN} · Alavancagem: {state['max_leverage']:.1f}x · Degrau: {state['grid_step_pct']*100:.2f}% · Máx. Fatias: {state['max_open_slices']}</div>
-          <div class="pill">{modo_txt}</div>
-        </div>
-        <div class="strip">
-          <b>Status:</b> {state['last_action']} &nbsp;|&nbsp; <b>Preço {COIN}:</b> {preco_txt} &nbsp;|&nbsp; <b>Âncora:</b> {ancora_txt} &nbsp;|&nbsp; <b>Erro:</b> <span class="{'err' if state['error'] else 'ok'}">{state['error'] or 'Nenhum'}</span>
-        </div>
+    @property
+    def current_notional(self) -> float:
+        return sum(s.notional_usd for s in self.state.slices)
 
-        <div class="cards-5">
-          <div class="card">
-            <div class="card-lbl">Banca / Margem</div>
-            <div class="card-val">${state['bankroll_usd']:.2f}</div>
-            <div class="card-sub">Alav. máx. {state['max_leverage']:.1f}x</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">Fatia / Ordem</div>
-            <div class="card-val">${state['slice_notional']:.2f}</div>
-            <div class="card-sub">Mínimo ${state['min_order_notional']:.2f}</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">Fatias Abertas</div>
-            <div class="card-val">{state['open_slices']} / {state['max_open_slices']}</div>
-            <div class="card-sub">Degrau {state['grid_step_pct']*100:.2f}%</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">Exposição Atual</div>
-            <div class="card-val">${exposicao_atual:.2f}</div>
-            <div class="card-sub">Teto ${teto_exposicao:.2f}</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">Ordens / Ciclos</div>
-            <div class="card-val">{state['orders_sent']} / {state['cycles_completed']}</div>
-            <div class="card-sub">Médio {medio_txt}</div>
-          </div>
-        </div>
+    @property
+    def margin_used_est(self) -> float:
+        lev = max(self.cfg.max_leverage, 1.0)
+        return self.current_notional / lev
 
-        <div class="cards-4">
-          <div class="card">
-            <div class="card-lbl">Preço Atual {COIN}</div>
-            <div class="card-val">{preco_txt}</div>
-            <div class="card-sub">Atualiza a cada {POLL_SECONDS:.0f}s</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">PnL Realizado Líq.</div>
-            <div class="card-val">${net_realized:+.4f}</div>
-            <div class="card-sub">Taxas est.: ${state['total_fees_est']:.4f}</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">PnL Não Realizado</div>
-            <div class="card-val">${unrealized:+.4f}</div>
-            <div class="card-sub">Sobre ${exposicao_atual:.2f} aberto</div>
-          </div>
-          <div class="card">
-            <div class="card-lbl">Resultado Total Est.</div>
-            <div class="card-val">${total_pnl:+.4f}</div>
-            <div class="card-sub">Regra 777: 30/35/35 nos lucros</div>
-          </div>
-        </div>
+    @property
+    def free_margin_est(self) -> float:
+        return max(0.0, (self.cfg.bankroll_usd + self.state.cash_pnl_usd) - self.margin_used_est)
 
-        <div class="section-title">Histórico de operações</div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Hora</th>
-                <th>Lado</th>
-                <th>Ativo</th>
-                <th>Valor</th>
-                <th>Preço</th>
-                <th>Fatias</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody>{rows_html}</tbody>
-          </table>
-        </div>
+    def round_trip_fee_usd(self, notional_usd: float) -> float:
+        return notional_usd * self.cfg.fee_rate_per_side * 2.0
 
-        <div class="section-title">Logs ao vivo</div>
-        <div class="log-box">{logs_html}</div>
-      </div>
-    </body>
-    </html>
-    """
+    def score_in_entry_band(self) -> bool:
+        return self.cfg.entry_score_min <= self.state.composite_score <= self.cfg.entry_score_max
+
+    def _build_exchange(self) -> Exchange:
+        if not self.cfg.hl_private_key or not self.cfg.hl_account_address:
+            raise ValueError("Defina HL_API_PRIVATE_KEY e HL_ACCOUNT_ADDRESS nas variáveis de ambiente para DRY_RUN=false.")
+        wallet = Account.from_key(self.cfg.hl_private_key)
+        base_url = constants.TESTNET_API_URL if self.cfg.hl_use_testnet else constants.MAINNET_API_URL
+        return Exchange(wallet=wallet, base_url=base_url, account_address=self.cfg.hl_account_address)
+
+    def _post_info(self, payload: Dict[str, Any], timeout: float = 6.0) -> Any:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            HYPERLIQUID_INFO_URL,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def fetch_hyperliquid_book_data(self) -> Optional[Dict[str, float]]:
+        try:
+            book = self._post_info({"type": "l2Book", "coin": self.cfg.symbol})
+            if not isinstance(book, dict):
+                return None
+            levels = book.get("levels")
+            if not levels or len(levels) < 2:
+                return None
+            bids = levels[0]
+            asks = levels[1]
+            if not bids or not asks:
+                return None
+            best_bid = float(bids[0]["px"])
+            best_ask = float(asks[0]["px"])
+            if best_bid <= 0 or best_ask <= 0:
+                return None
+            mid = (best_bid + best_ask) / 2.0
+            spread_pct = ((best_ask - best_bid) / mid) * 100.0
+            return {
+                "price": round(mid, 4),
+                "spread_pct": round(spread_pct, 4),
+            }
+        except Exception as exc:
+            logger.debug("Falha ao consultar l2Book (%s): %s", self.cfg.symbol, exc)
+            return None
+
+    def fetch_simulated_price(self) -> float:
+        self._sim_step += 1
+        base_price = 90000.0
+        wave = math.sin(self._sim_step * 0.12) * 1800.0
+        ripple = math.cos(self._sim_step * 0.45) * 260.0
+        return round(base_price + wave + ripple, 4)
+
+    def _compute_composite_score(
+        self,
+        ema_fast: Optional[float],
+        ema_mid: Optional[float],
+        bb_pct_b: Optional[float],
+        atr_pct: Optional[float],
+        spread_pct: Optional[float],
+    ) -> float:
+        hist = self.state.price_history
+        last_px = hist[-1]
+
+        trend_score = 18.0
+        if ema_fast is not None and ema_mid is not None and ema_mid > 0:
+            diff_pct = ((last_px - ema_mid) / ema_mid) * 100.0
+            if ema_fast >= ema_mid and diff_pct >= -1.2:
+                trend_score = 32.0
+            elif abs(diff_pct) <= 2.0:
+                trend_score = 26.0
+            else:
+                trend_score = 16.0
+
+        mom_score = 12.0
+        if len(hist) >= 4:
+            short_slope = (last_px - hist[-4]) / hist[-4] * 100.0
+            if short_slope >= 0:
+                mom_score += 7.0
+            elif short_slope >= -0.8:
+                mom_score += 5.0
+        if bb_pct_b is not None:
+            if 0.15 <= bb_pct_b <= 0.85:
+                mom_score += 15.0
+            elif 0.0 <= bb_pct_b <= 1.0:
+                mom_score += 10.0
+            else:
+                mom_score += 6.0
+
+        if spread_pct is None:
+            flow_score = 15.0
+        elif spread_pct <= 0.02:
+            flow_score = 20.0
+        elif spread_pct <= 0.05:
+            flow_score = 16.0
+        else:
+            flow_score = 10.0
+
+        if atr_pct is None:
+            risk_score = 15.0
+        elif 0.01 <= atr_pct <= 0.80:
+            risk_score = 20.0
+        elif atr_pct <= 1.40:
+            risk_score = 15.0
+        else:
+            risk_score = 9.0
+
+        total = round(min(100.0, max(0.0, trend_score + mom_score + flow_score + risk_score)), 2)
+        self.state.score_breakdown = {
+            "trend_35": round(min(35.0, trend_score), 2),
+            "momentum_25": round(min(25.0, mom_score), 2),
+            "flow_20": round(min(20.0, flow_score), 2),
+            "risk_20": round(min(20.0, risk_score), 2),
+        }
+        self.state.composite_score = total
+        return total
+
+    def _update_indicators(self, spread_pct: Optional[float]) -> bool:
+        hist = self.state.price_history
+        ema_fast = calc_ema(hist, self.cfg.ema_fast_period)
+        ema_mid = calc_ema(hist, self.cfg.ema_mid_period)
+        bb_pct_b = calc_bollinger_percent_b(hist, self.cfg.bb_period, self.cfg.bb_std_mult)
+        atr_pct = calc_atr_pct(hist, self.cfg.atr_period)
+
+        self.state.last_indicators = {
+            "ema_fast": ema_fast,
+            "ema_mid": ema_mid,
+            "bb_percent_b": bb_pct_b,
+            "atr_pct": atr_pct,
+            "spread_pct": spread_pct,
+        }
+
+        self._compute_composite_score(ema_fast, ema_mid, bb_pct_b, atr_pct, spread_pct)
+
+        if len(hist) < 6:
+            return False
+        recent_avg = sum(hist[-3:]) / 3.0
+        prev_avg = sum(hist[-6:-3]) / 3.0
+        ema_bearish = (ema_fast is not None and ema_mid is not None and ema_fast < ema_mid)
+        return (recent_avg < prev_avg) and ema_bearish
+
+    def get_market_state(self) -> Dict[str, Any]:
+        price: Optional[float] = None
+        spread_pct: Optional[float] = None
+        source = "simulado"
+
+        if self.cfg.use_live_price_feed:
+            live = self.fetch_hyperliquid_book_data()
+            if live is not None:
+                price = live["price"]
+                spread_pct = live["spread_pct"]
+                source = "hyperliquid_l2"
+
+        if price is None:
+            price = self.fetch_simulated_price()
+            spread_pct = None
+            source = "simulado"
+
+        self.state.last_spread_pct = spread_pct
+        self.state.record_price(price, self.cfg.max_price_history)
+        turning_down = self._update_indicators(spread_pct)
+
+        return {
+            "price": price,
+            "source": source,
+            "momentum_turning_down": turning_down,
+        }
+
+    def sync_existing_positions(self) -> None:
+        if not self.cfg.dry_run:
+            self.exchange = self._build_exchange()
+            lev_res = self.exchange.update_leverage(int(round(self.cfg.max_leverage)), self.cfg.symbol, is_cross=True)
+            msg = f"MODO REAL ATIVO | {self.cfg.symbol} | Alavancagem {self.cfg.max_leverage:.1f}x | Resposta: {lev_res}"
+            self.state.record_event(msg, self.cfg.max_history_items)
+            logger.info(msg)
+        else:
+            logger.info(
+                "Modo DRY_RUN=True | Ativo: %s | Banca: $%.2f | Fatia: $%.2f | Máx fatias: %d",
+                self.cfg.symbol,
+                self.cfg.bankroll_usd,
+                self.cfg.slice_notional,
+                self.cfg.max_open_slices,
+            )
+
+    def _send_real_order(self, is_buy: bool, price: float, notional_usd: float, reduce_only: bool) -> Dict[str, Any]:
+        if self.exchange is None:
+            raise RuntimeError("Cliente Exchange não inicializado.")
+        sz = round(notional_usd / price, 5)
+        if sz <= 0 or (sz * price) < self.cfg.min_order_notional:
+            raise ValueError("Tamanho da ordem inválido ou abaixo do mínimo de $10.")
+        limit_px = round(price * (1.0015 if is_buy else 0.9985), 1)
+        return self.exchange.order(
+            name=self.cfg.symbol,
+            is_buy=is_buy,
+            sz=sz,
+            limit_px=limit_px,
+            order_type={"limit": {"tif": "Ioc"}},
+            reduce_only=reduce_only,
+        )
+
+    def _can_open_new_slice(self, price: float, now: float) -> bool:
+        if self.state.cash_pnl_usd <= -abs(self.cfg.max_cycle_drawdown_usd):
+            self.state.last_block_reason = f"Trava perda global (-${abs(self.cfg.max_cycle_drawdown_usd):.2f})"
+            return False
+
+        next_margin_used = (self.current_notional + self.cfg.slice_notional) / max(self.cfg.max_leverage, 1.0)
+        next_free_margin = (self.cfg.bankroll_usd + self.state.cash_pnl_usd) - next_margin_used
+        if next_free_margin < self.cfg.min_free_margin_usd:
+            self.state.last_block_reason = f"Trava margem livre (< ${self.cfg.min_free_margin_usd:.2f})"
+            return False
+
+        if self.cfg.require_score_for_entry and not self.score_in_entry_band():
+            self.state.last_block_reason = f"Índice {self.state.composite_score:.1f} fora de {self.cfg.entry_score_min:.0f}-{self.cfg.entry_score_max:.0f}"
+            return False
+
+        if len(self.state.slices) >= self.cfg.max_open_slices:
+            self.state.last_block_reason = f"Limite de {self.cfg.max_open_slices} fatias atingido"
+            return False
+
+        if self.cfg.slice_notional < self.cfg.min_order_notional:
+            self.state.last_block_reason = f"Fatia abaixo de ${self.cfg.min_order_notional:.2f}"
+            return False
+
+        if self.current_notional + self.cfg.slice_notional > self.max_notional_allowed + 1e-9:
+            self.state.last_block_reason = f"Teto de exposição (${self.max_notional_allowed:.2f}) atingido"
+            return False
+
+        if (now - self.state.last_entry_ts) < self.cfg.cooldown_seconds:
+            self.state.last_block_reason = "Aguardando cooldown entre entradas"
+            return False
+
+        if self.state.last_anchor_price is None:
+            self.state.last_block_reason = None
+            return True
+
+        drop_pct = (self.state.last_anchor_price - price) / self.state.last_anchor_price
+        if drop_pct < self.cfg.grid_step_pct:
+            self.state.last_block_reason = f"Queda {drop_pct*100:.2f}% < degrau {self.cfg.grid_step_pct*100:.2f}%"
+            return False
+
+        self.state.last_block_reason = None
+        return True
+
+    def _open_slice(self, price: float, now: float, source: str) -> None:
+        sz = round(self.cfg.slice_notional / price, 5)
+        if not self.cfg.dry_run:
+            api_res = self._send_real_order(is_buy=True, price=price, notional_usd=self.cfg.slice_notional, reduce_only=False)
+            logger.info("Resposta ordem real BUY: %s", api_res)
+
+        s = GridSlice(
+            slice_id=self._next_slice_id,
+            entry_price=price,
+            notional_usd=self.cfg.slice_notional,
+            size_coin=sz,
+            opened_at=now,
+        )
+        self._next_slice_id += 1
+        self.state.slices.append(s)
+        self.state.total_buys += 1
+        self.state.last_entry_ts = now
+        self.state.last_anchor_price = price
+
+        mode_tag = "SIM_BUY" if self.cfg.dry_run else "LIVE_BUY"
+        msg = (
+            f"{mode_tag} #{s.slice_id} ({source}) @ {price:.2f} | Índice: {self.state.composite_score:.1f}/100 | "
+            f"Fatia: ${s.notional_usd:.2f} | Exposição: ${self.current_notional:.2f}/${self.max_notional_allowed:.2f} | "
+            f"Abertas: {len(self.state.slices)}"
+        )
+        self.state.record_event(msg, self.cfg.max_history_items)
+        logger.info(msg)
+
+    def _evaluate_exits(self, price: float, momentum_turning_down: bool, source: str) -> None:
+        remaining: List[GridSlice] = []
+        for s in self.state.slices:
+            gross_pct = (price - s.entry_price) / s.entry_price
+            if gross_pct > s.peak_pnl_pct:
+                s.peak_pnl_pct = gross_pct
+
+            gross_usd = s.notional_usd * gross_pct
+            fee_usd = self.round_trip_fee_usd(s.notional_usd)
+            net_usd = gross_usd - fee_usd
+
+            hit_full_tp = gross_pct >= self.cfg.take_profit_pct
+            hit_early_exit = (
+                gross_pct >= self.cfg.early_exit_min_profit_pct
+                and momentum_turning_down
+                and net_usd >= self.cfg.min_net_profit_per_slice_usd
+            )
+
+            if (hit_full_tp or hit_early_exit) and net_usd >= self.cfg.min_net_profit_per_slice_usd:
+                if not self.cfg.dry_run:
+                    api_res = self._send_real_order(is_buy=False, price=price, notional_usd=s.notional_usd, reduce_only=True)
+                    logger.info("Resposta ordem real SELL: %s", api_res)
+
+                self.state.cash_pnl_usd += net_usd
+                self.state.realized_fees_usd += fee_usd
+                self.state.total_sells += 1
+
+                if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
+                    self.state.last_anchor_price = price
+
+                reason = "TP" if hit_full_tp else "DEFESA_LUCRO"
+                mode_tag = "SIM_SELL" if self.cfg.dry_run else "LIVE_SELL"
+                msg = (
+                    f"{mode_tag} ({reason}) #{s.slice_id} ({source}) @ {price:.2f} | "
+                    f"Bruto: {gross_pct * 100:.2f}% (${gross_usd:+.4f}) | "
+                    f"Taxa: -${fee_usd:.4f} | Líquido: ${net_usd:+.4f} | "
+                    f"PnL Líquido Acum: ${self.state.cash_pnl_usd:+.2f}"
+                )
+                self.state.record_event(msg, self.cfg.max_history_items)
+                logger.info(msg)
+            else:
+                remaining.append(s)
+
+        self.state.slices = remaining
+
+    def step(self) -> None:
+        now = time.time()
+        market = self.get_market_state()
+        price = market["price"]
+        source = market["source"]
+        turning_down = bool(market["momentum_turning_down"])
+
+        if self.state.last_anchor_price is None:
+            self.state.last_anchor_price = price
+
+        self._evaluate_exits(price=price, momentum_turning_down=turning_down, source=source)
+
+        if self._can_open_new_slice(price=price, now=now):
+            self._open_slice(price=price, now=now, source=source)
+
+    def run(self, max_iterations: Optional[int] = None) -> None:
+        self.sync_existing_positions()
+        iters = 0
+        try:
+            while True:
+                self.step()
+                iters += 1
+                if max_iterations is not None and iters >= max_iterations:
+                    break
+                time.sleep(self.cfg.loop_sleep_seconds)
+        except KeyboardInterrupt:
+            logger.info("Execução interrompida manualmente.")
+
+
+def _create_bot_config() -> BotConfig:
+    fast_test = os.getenv("FAST_TEST") == "1"
+    use_live_feed = parse_bool("USE_LIVE_FEED", True)
+    return BotConfig(
+        symbol=(os.getenv("BOT_SYMBOL") or os.getenv("HL_COIN") or "BTC").strip().strip("'").strip('"').upper() or "BTC",
+        dry_run=parse_bool("DRY_RUN", False),
+        use_live_price_feed=use_live_feed,
+        bankroll_usd=parse_float("BANKROLL_USD", 200.0),
+        max_leverage=parse_float("MAX_LEVERAGE", 2.0),
+        min_order_notional=parse_float("MIN_ORDER_NOTIONAL", 10.0),
+        slice_notional=parse_float("SLICE_NOTIONAL", 10.0),
+        max_open_slices=parse_int("MAX_OPEN_SLICES", 30),
+        grid_step_pct=parse_float("GRID_STEP_PCT", 0.008),
+        take_profit_pct=parse_float("TAKE_PROFIT_PCT", 0.030),
+        early_exit_min_profit_pct=parse_float("EARLY_EXIT_MIN_PROFIT_PCT", 0.008),
+        entry_score_min=parse_float("ENTRY_SCORE_MIN", 80.0),
+        entry_score_max=parse_float("ENTRY_SCORE_MAX", 100.0),
+        require_score_for_entry=parse_bool("REQUIRE_SCORE_FOR_ENTRY", True),
+        fee_rate_per_side=parse_float("FEE_RATE_PER_SIDE", 0.00045),
+        min_net_profit_per_slice_usd=parse_float("MIN_NET_PROFIT_USD", 0.02),
+        cooldown_seconds=5 if fast_test else parse_int("COOLDOWN_SECONDS", 30),
+        max_cycle_drawdown_usd=parse_float("MAX_CYCLE_DRAWDOWN_USD", 16.00),
+        min_free_margin_usd=parse_float("MIN_FREE_MARGIN_USD", 100.00),
+        loop_sleep_seconds=1 if fast_test else parse_int("LOOP_SLEEP_SECONDS", 5),
+        max_history_items=parse_int("MAX_HISTORY_ITEMS", 200),
+        max_price_history=parse_int("MAX_PRICE_HISTORY", 250),
+        hl_private_key=(os.getenv("HL_API_PRIVATE_KEY") or "").strip().strip("'").strip('"'),
+        hl_account_address=(os.getenv("HL_ACCOUNT_ADDRESS") or "").strip().strip("'").strip('"'),
+        hl_use_testnet=parse_bool("HL_USE_TESTNET", False),
+    )
+
+
+app = FastAPI(title="BTC DCA + Grid Bot", version="1.4.0")
+
+config = _create_bot_config()
+engine = BtcDCAGridEngine(config)
+
+_worker_lock = threading.Lock()
+_worker_thread: Optional[threading.Thread] = None
+_started_at: float = time.time()
+
+
+def _background_loop() -> None:
+    max_iters_env = os.getenv("MAX_ITERATIONS")
+    max_iters = int(max_iters_env) if (max_iters_env and max_iters_env.isdigit()) else None
+    engine.run(max_iterations=max_iters)
+
+
+def ensure_engine_started() -> None:
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread is None or not _worker_thread.is_alive():
+            _worker_thread = threading.Thread(
+                target=_background_loop,
+                name="BtcDCAGridWorker",
+                daemon=True,
+            )
+            _worker_thread.start()
 
 
 @app.on_event("startup")
-def start_loop() -> None:
-    info = Info(BASE_URL, skip_ws=True)
-    exchange = None if DRY_RUN else build_exchange_client()
+async def on_startup() -> None:
+    ensure_engine_started()
 
-    if not DRY_RUN and exchange is not None:
-        try:
-            lev_res = exchange.update_leverage(int(MAX_LEVERAGE), COIN, is_cross=True)
-            push_log(f"Alavancagem {MAX_LEVERAGE}x ativada para {COIN}: {lev_res}")
-        except Exception as exc:
-            push_log(f"Erro ao ajustar alavancagem inicial: {exc}")
 
-    def loop() -> None:
-        while True:
-            try:
-                run_step(info, exchange)
-            except Exception as exc:
-                state["error"] = str(exc)
-                push_log(f"Erro no ciclo: {exc}")
-            time.sleep(POLL_SECONDS)
+@app.get("/health")
+async def health() -> Dict[str, Any]:
+    ensure_engine_started()
+    return {"ok": True, "worker_alive": bool(_worker_thread and _worker_thread.is_alive())}
 
-    threading.Thread(target=loop, daemon=True).start()
+
+@app.get("/status")
+@app.get("/api/status")
+async def status() -> Dict[str, Any]:
+    ensure_engine_started()
+    last_price = engine.state.price_history[-1] if engine.state.price_history else None
+    slices_snapshot = []
+    unrealized_net_usd = 0.0
+
+    for s in engine.state.slices:
+        gross_pct = ((last_price - s.entry_price) / s.entry_price) if last_price else 0.0
+        gross_usd = s.notional_usd * gross_pct
+        fee_usd = engine.round_trip_fee_usd(s.notional_usd)
+        net_usd = gross_usd - fee_usd
+        unrealized_net_usd += net_usd
+        slices_snapshot.append(
+            {
+                "slice_id": s.slice_id,
+                "entry_price": s.entry_price,
+                "notional_usd": s.notional_usd,
+                "gross_pct": round(gross_pct * 100, 3),
+                "net_usd": round(net_usd, 4),
+            }
+        )
+
+    return {
+        "service": "online",
+        "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
+        "uptime_seconds": int(time.time() - _started_at),
+        "symbol": config.symbol,
+        "dry_run": config.dry_run,
+        "grid_step_pct": config.grid_step_pct,
+        "last_price": last_price,
+        "last_anchor_price": engine.state.last_anchor_price,
+        "last_block_reason": engine.state.last_block_reason,
+        "composite_score": engine.state.composite_score,
+        "entry_score_min": config.entry_score_min,
+        "entry_score_max": config.entry_score_max,
+        "in_entry_band": engine.score_in_entry_band(),
+        "score_breakdown": engine.state.score_breakdown,
+        "indicators": engine.state.last_indicators,
+        "bankroll_usd": config.bankroll_usd,
+        "max_leverage": config.max_leverage,
+        "current_notional_usd": round(engine.current_notional, 2),
+        "max_notional_usd": round(engine.max_notional_allowed, 2),
+        "free_margin_est_usd": round(engine.free_margin_est, 2),
+        "min_free_margin_usd": round(config.min_free_margin_usd, 2),
+        "max_cycle_drawdown_usd": round(config.max_cycle_drawdown_usd, 2),
+        "open_slices_count": len(slices_snapshot),
+        "max_open_slices": config.max_open_slices,
+        "open_slices": slices_snapshot,
+        "total_buys": engine.state.total_buys,
+        "total_sells": engine.state.total_sells,
+        "realized_fees_usd": round(engine.state.realized_fees_usd, 4),
+        "cash_pnl_usd": round(engine.state.cash_pnl_usd, 4),
+        "unrealized_net_usd": round(unrealized_net_usd, 4),
+        "recent_events": list(reversed(engine.state.recent_events[-30:])),
+    }
+
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Painel Robô Bitcoin — Índice 80–100 & DCA/Grid</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0b0f17;
+      color: #e5e7eb;
+      padding: 20px;
+    }
+    .container { max-width: 1140px; margin: 0 auto; }
+    .header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 20px; padding-bottom: 14px; border-bottom: 1px solid #1f2937;
+    }
+    .title { font-size: 1.35rem; font-weight: 700; color: #f9fafb; }
+    .badge {
+      padding: 5px 12px; border-radius: 999px; font-size: 0.8rem; font-weight: 600;
+      background: #064e3b; color: #6ee7b7; border: 1px solid #059669;
+    }
+    .badge.test { background: #1e3a8a; color: #93c5fd; border-color: #3b82f6; }
+    .badge.zone-on { background: #065f46; color: #a7f3d0; border-color: #10b981; }
+    .badge.zone-wait { background: #374151; color: #d1d5db; border-color: #4b5563; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .card {
+      background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 15px;
+    }
+    .card.highlight {
+      border-color: #10b981; box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.25);
+    }
+    .label { font-size: 0.78rem; color: #9ca3af; margin-bottom: 6px; }
+    .value { font-size: 1.35rem; font-weight: 700; color: #f9fafb; }
+    .sub { font-size: 0.76rem; color: #6b7280; margin-top: 4px; }
+    .pos { color: #34d399; }
+    .neg { color: #f87171; }
+    .bar-wrap {
+      width: 100%; height: 12px; background: #1f2937; border-radius: 999px;
+      position: relative; overflow: hidden; margin-top: 10px;
+    }
+    .bar-fill {
+      height: 100%; background: linear-gradient(90deg, #3b82f6, #10b981);
+      transition: width 0.3s ease;
+    }
+    .section {
+      background: #111827; border: 1px solid #1f2937; border-radius: 12px;
+      padding: 16px; margin-bottom: 18px;
+    }
+    .section h2 { font-size: 1rem; margin-bottom: 12px; color: #d1d5db; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #1f2937; }
+    th { color: #9ca3af; font-weight: 600; }
+    .logs {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem; background: #090d14; border-radius: 8px; padding: 12px;
+      max-height: 260px; overflow-y: auto; line-height: 1.55;
+    }
+    .log-line { padding: 3px 0; border-bottom: 1px solid #111827; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <div class="title">Painel Robô Bitcoin — <span id="sym">BTC</span> (Índice 80–100)</div>
+        <div class="sub">Atualização automática a cada 5s • Banca $<span id="bankroll">200.00</span> • Máx <span id="lev">2.0</span>x • Trava margem livre $<span id="min-margin">100.00</span> • Trava perda -$<span id="max-dd">16.00</span></div>
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <span id="zone-badge" class="badge zone-wait">FORA DA FAIXA 80–100</span>
+        <span id="mode-badge" class="badge test">MODO TESTE (DRY_RUN)</span>
+      </div>
+    </div>
+
+    <div class="section" id="score-box">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
+        <h2>Índice Composto de Entrada (Faixa Alvo: <span id="band-range">80–100</span>)</h2>
+        <div class="value" id="score-val">0.0 / 100</div>
+      </div>
+      <div class="bar-wrap">
+        <div class="bar-fill" id="score-bar" style="width: 0%;"></div>
+      </div>
+      <div class="sub" style="margin-top:8px;">
+        Trend: <strong id="b-trend">0</strong>/35 •
+        Momentum: <strong id="b-mom">0</strong>/25 •
+        Flow: <strong id="b-flow">0</strong>/20 •
+        Risk: <strong id="b-risk">0</strong>/20 •
+        Trava/Filtro: <strong id="block-reason">Liberado</strong>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Preço Atual (Hyperliquid)</div>
+        <div class="value" id="price">—</div>
+        <div class="sub">Âncora grid: <span id="anchor">—</span></div>
+        <div class="sub"><span id="grid-step-label">Distância p/ degrau (0.80%)</span>: <span id="grid-step-dist">--</span></div>
+      </div>
+      <div class="card">
+        <div class="label">PnL Líquido Realizado</div>
+        <div class="value" id="pnl">$0.00</div>
+        <div class="sub">Taxas descontadas: <span id="fees">$0.0000</span></div>
+      </div>
+      <div class="card">
+        <div class="label">Exposição / Fatias Abertas</div>
+        <div class="value" id="slices">0 / 30</div>
+        <div class="sub">Alocado: <span id="notional">$0.00 / $400.00</span> • Margem livre: <span id="free-margin">$200.00</span></div>
+      </div>
+      <div class="card">
+        <div class="label">Ciclos Executados</div>
+        <div class="value" id="cycles">0C / 0V</div>
+        <div class="sub">PnL aberto líquido: <span id="unrealized">$0.00</span></div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">EMA Rápida (9) / Média (21)</div>
+        <div class="value" id="emas">—</div>
+        <div class="sub">Leitura de tendência curta</div>
+      </div>
+      <div class="card">
+        <div class="label">Bollinger %B (20, 2.0)</div>
+        <div class="value" id="bbb">—</div>
+        <div class="sub">Posição nas bandas (0=inf, 1=sup)</div>
+      </div>
+      <div class="card">
+        <div class="label">ATR % (14)</div>
+        <div class="value" id="atr">—</div>
+        <div class="sub">Volatilidade média recente</div>
+      </div>
+      <div class="card">
+        <div class="label">Spread Livro L2</div>
+        <div class="value" id="spread">—</div>
+        <div class="sub">Diferença bid/ask na Hyperliquid</div>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Fatias Abertas no Grid</h2>
+      <table>
+        <thead>
+          <tr>
+            <th># Fatia</th>
+            <th>Preço Entrada</th>
+            <th>Tamanho</th>
+            <th>Variação Bruta</th>
+            <th>Resultado Líquido (c/ taxa)</th>
+          </tr>
+        </thead>
+        <tbody id="slices-body">
+          <tr><td colspan="5" style="color:#6b7280;">Nenhuma fatia aberta no momento.</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="section">
+      <h2>Histórico Recente de Execuções</h2>
+      <div class="logs" id="logs">Carregando eventos...</div>
+    </div>
+  </div>
+
+  <script>
+    async function refreshDashboard() {
+      try {
+        const res = await fetch('/api/status');
+        const d = await res.json();
+
+        document.getElementById('sym').textContent = d.symbol;
+        document.getElementById('bankroll').textContent = Number(d.bankroll_usd).toFixed(2);
+        document.getElementById('lev').textContent = Number(d.max_leverage).toFixed(1);
+        document.getElementById('min-margin').textContent = Number(d.min_free_margin_usd ?? 100).toFixed(2);
+        document.getElementById('max-dd').textContent = Number(d.max_cycle_drawdown_usd ?? 16).toFixed(2);
+        document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
+        document.getElementById('block-reason').textContent = d.last_block_reason || 'Liberado';
+
+        const score = Number(d.composite_score || 0);
+        document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
+        document.getElementById('score-bar').style.width = `${Math.max(0, Math.min(100, score))}%`;
+
+        const bd = d.score_breakdown || {};
+        document.getElementById('b-trend').textContent = Number(bd.trend_35 || 0).toFixed(1);
+        document.getElementById('b-mom').textContent = Number(bd.momentum_25 || 0).toFixed(1);
+        document.getElementById('b-flow').textContent = Number(bd.flow_20 || 0).toFixed(1);
+        document.getElementById('b-risk').textContent = Number(bd.risk_20 || 0).toFixed(1);
+
+        const zoneBadge = document.getElementById('zone-badge');
+        const scoreBox = document.getElementById('score-box');
+        if (d.in_entry_band) {
+          zoneBadge.textContent = 'ZONA DE ENTRADA (80–100)';
+          zoneBadge.className = 'badge zone-on';
+          scoreBox.className = 'section highlight';
+        } else {
+          zoneBadge.textContent = `ÍNDICE ${score.toFixed(0)} (ALVO 80–100)`;
+          zoneBadge.className = 'badge zone-wait';
+          scoreBox.className = 'section';
+        }
+
+        const badge = document.getElementById('mode-badge');
+        if (d.dry_run) {
+          badge.textContent = 'MODO TESTE (DRY_RUN)';
+          badge.className = 'badge test';
+        } else {
+          badge.textContent = 'AO VIVO (REAL)';
+          badge.className = 'badge';
+        }
+
+        document.getElementById('price').textContent = d.last_price ? '$' + Number(d.last_price).toFixed(2) : '—';
+        document.getElementById('anchor').textContent = d.last_anchor_price ? '$' + Number(d.last_anchor_price).toFixed(2) : '—';
+        document.getElementById('free-margin').textContent = '$' + Number(d.free_margin_est_usd ?? d.bankroll_usd).toFixed(2);
+
+        const ind = d.indicators || {};
+        const emaF = ind.ema_fast != null ? Number(ind.ema_fast).toFixed(2) : '—';
+        const emaM = ind.ema_mid != null ? Number(ind.ema_mid).toFixed(2) : '—';
+        document.getElementById('emas').textContent = `${emaF} / ${emaM}`;
+        document.getElementById('bbb').textContent = ind.bb_percent_b != null ? Number(ind.bb_percent_b).toFixed(2) : '—';
+        document.getElementById('atr').textContent = ind.atr_pct != null ? Number(ind.atr_pct).toFixed(4) + '%' : '—';
+        document.getElementById('spread').textContent = ind.spread_pct != null ? Number(ind.spread_pct).toFixed(4) + '%' : '—';
+
+        const pnlEl = document.getElementById('pnl');
+        const pnlVal = Number(d.cash_pnl_usd);
+        pnlEl.textContent = (pnlVal >= 0 ? '+$' : '-$') + Math.abs(pnlVal).toFixed(2);
+        pnlEl.className = 'value ' + (pnlVal >= 0 ? 'pos' : 'neg');
+
+        document.getElementById('fees').textContent = '-$' + Number(d.realized_fees_usd).toFixed(4);
+
+        const p = Number(d.last_price);
+        const a = Number(d.last_anchor_price);
+        const stepPct = Number(d.grid_step_pct ?? 0.008) * 100;
+        const stepLabelEl = document.getElementById('grid-step-label');
+        if (stepLabelEl) {
+          stepLabelEl.textContent = `Distância p/ degrau (${stepPct.toFixed(2)}%)`;
+        }
+        const stepEl = document.getElementById('grid-step-dist');
+        if (stepEl) {
+          if (p > 0 && a > 0) {
+            const dropPct = ((a - p) / a) * 100;
+            const remainingPct = stepPct - dropPct;
+            const targetPrice = a * (1 - stepPct / 100);
+            stepEl.textContent = remainingPct <= 0
+              ? `GATILHO ATINGIDO (${dropPct.toFixed(3)}% / alvo $${targetPrice.toFixed(2)})`
+              : `queda ${dropPct.toFixed(3)}% (falta ${remainingPct.toFixed(3)}% • alvo ~$${targetPrice.toFixed(2)})`;
+          } else {
+            stepEl.textContent = '--';
+          }
+        }
+
+        document.getElementById('slices').textContent = `${d.open_slices_count} / ${d.max_open_slices}`;
+        document.getElementById('notional').textContent = `$${Number(d.current_notional_usd).toFixed(2)} / $${Number(d.max_notional_usd).toFixed(2)}`;
+        document.getElementById('cycles').textContent = `${d.total_buys}C / ${d.total_sells}V`;
+
+        const unEl = document.getElementById('unrealized');
+        const unVal = Number(d.unrealized_net_usd);
+        unEl.textContent = (unVal >= 0 ? '+$' : '-$') + Math.abs(unVal).toFixed(2);
+        unEl.className = unVal >= 0 ? 'pos' : 'neg';
+
+        const tbody = document.getElementById('slices-body');
+        if (!d.open_slices || d.open_slices.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="5" style="color:#6b7280;">Nenhuma fatia aberta no momento.</td></tr>';
+        } else {
+          tbody.innerHTML = d.open_slices.map(s => {
+            const cls = s.net_usd >= 0 ? 'pos' : 'neg';
+            return `<tr>
+              <td>#${s.slice_id}</td>
+              <td>$${Number(s.entry_price).toFixed(2)}</td>
+              <td>$${Number(s.notional_usd).toFixed(2)}</td>
+              <td class="${cls}">${s.gross_pct >= 0 ? '+' : ''}${Number(s.gross_pct).toFixed(2)}%</td>
+              <td class="${cls}">${s.net_usd >= 0 ? '+$' : '-$'}${Math.abs(s.net_usd).toFixed(4)}</td>
+            </tr>`;
+          }).join('');
+        }
+
+        const logsEl = document.getElementById('logs');
+        if (!d.recent_events || d.recent_events.length === 0) {
+          logsEl.innerHTML = '<div class="log-line">Aguardando primeira movimentação do grid...</div>';
+        } else {
+          logsEl.innerHTML = d.recent_events.map(e => `<div class="log-line">${e}</div>`).join('');
+        }
+      } catch (err) {
+        console.error('Erro ao atualizar painel:', err);
+      }
+    }
+
+    refreshDashboard();
+    setInterval(refreshDashboard, 5000);
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard() -> HTMLResponse:
+    ensure_engine_started()
+    return HTMLResponse(content=DASHBOARD_HTML)
