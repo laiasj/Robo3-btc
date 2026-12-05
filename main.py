@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import logging
 import threading
@@ -15,25 +16,57 @@ from hyperliquid.utils import constants
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("robo3-btc")
 
+
+def parse_float(env_name: str, default: float) -> float:
+    raw = os.getenv(env_name)
+    if raw is None:
+        return float(default)
+    cleaned = raw.strip().strip("'").strip('"').strip()
+    if not cleaned:
+        return float(default)
+    try:
+        return float(cleaned)
+    except ValueError:
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+        if match:
+            return float(match.group(0))
+        return float(default)
+
+
+def parse_int(env_name: str, default: int) -> int:
+    return int(round(parse_float(env_name, float(default))))
+
+
+def parse_bool(env_name: str, default: bool) -> bool:
+    raw = os.getenv(env_name)
+    if raw is None:
+        return default
+    cleaned = raw.strip().strip("'").strip('"').strip().lower()
+    if cleaned in ("1", "true", "yes", "on", "sim"):
+        return True
+    if cleaned in ("0", "false", "no", "off", "nao", "não"):
+        return False
+    return default
+
+
 # ==========================================
 # 1. CONFIGURAÇÕES DO ROBÔ 3 (BTC / HYPERLIQUID — MODO REAL)
 # ==========================================
-COIN = os.getenv("HL_COIN", "BTC")
-BANKROLL_USD = float(os.getenv("BANKROLL_USD", "200.0"))
-SLICE_NOTIONAL = float(os.getenv("SLICE_NOTIONAL", "10.0"))
-MIN_ORDER_NOTIONAL = float(os.getenv("MIN_ORDER_NOTIONAL", "10.0"))
-MAX_OPEN_SLICES = int(os.getenv("MAX_OPEN_SLICES", "30"))
-MAX_LEVERAGE = float(os.getenv("MAX_LEVERAGE", "2.0"))
-GRID_STEP_PCT = float(os.getenv("GRID_STEP_PCT", "0.008"))          # 0.80%
-PROFIT_DEFENSE_PCT = float(os.getenv("PROFIT_DEFENSE_PCT", "0.008"))
-FEE_RATE_PER_SIDE = float(os.getenv("FEE_RATE_PER_SIDE", "0.00045"))
-POLL_SECONDS = float(os.getenv("POLL_SECONDS", "5.0"))
+COIN = (os.getenv("HL_COIN") or "BTC").strip().strip("'").strip('"').upper() or "BTC"
+BANKROLL_USD = parse_float("BANKROLL_USD", 200.0)
+SLICE_NOTIONAL = parse_float("SLICE_NOTIONAL", 10.0)
+MIN_ORDER_NOTIONAL = parse_float("MIN_ORDER_NOTIONAL", 10.0)
+MAX_OPEN_SLICES = parse_int("MAX_OPEN_SLICES", 30)
+MAX_LEVERAGE = parse_float("MAX_LEVERAGE", 2.0)
+GRID_STEP_PCT = parse_float("GRID_STEP_PCT", 0.008)          # 0.80%
+PROFIT_DEFENSE_PCT = parse_float("PROFIT_DEFENSE_PCT", 0.008)
+FEE_RATE_PER_SIDE = parse_float("FEE_RATE_PER_SIDE", 0.00045)
+POLL_SECONDS = parse_float("POLL_SECONDS", 5.0)
 
-# Modo real por padrão: só volta a simular se DRY_RUN=true for definido
-DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes", "on")
-HL_PRIVATE_KEY = os.getenv("HL_API_PRIVATE_KEY", "").strip()
-HL_ACCOUNT_ADDRESS = os.getenv("HL_ACCOUNT_ADDRESS", "").strip()
-HL_USE_TESTNET = os.getenv("HL_USE_TESTNET", "false").strip().lower() in ("1", "true", "yes", "on")
+DRY_RUN = parse_bool("DRY_RUN", False)
+HL_PRIVATE_KEY = (os.getenv("HL_API_PRIVATE_KEY") or "").strip().strip("'").strip('"')
+HL_ACCOUNT_ADDRESS = (os.getenv("HL_ACCOUNT_ADDRESS") or "").strip().strip("'").strip('"')
+HL_USE_TESTNET = parse_bool("HL_USE_TESTNET", False)
 
 BASE_URL = constants.TESTNET_API_URL if HL_USE_TESTNET else constants.MAINNET_API_URL
 
