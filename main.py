@@ -16,7 +16,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("robo3-btc")
 
 # ==========================================
-# 1. CONFIGURAÇÕES DO ROBÔ 3 (BTC / HYPERLIQUID)
+# 1. CONFIGURAÇÕES DO ROBÔ 3 (BTC / HYPERLIQUID — MODO REAL)
 # ==========================================
 COIN = os.getenv("HL_COIN", "BTC")
 BANKROLL_USD = float(os.getenv("BANKROLL_USD", "200.0"))
@@ -29,7 +29,8 @@ PROFIT_DEFENSE_PCT = float(os.getenv("PROFIT_DEFENSE_PCT", "0.008"))
 FEE_RATE_PER_SIDE = float(os.getenv("FEE_RATE_PER_SIDE", "0.00045"))
 POLL_SECONDS = float(os.getenv("POLL_SECONDS", "5.0"))
 
-DRY_RUN = os.getenv("DRY_RUN", "true").strip().lower() in ("1", "true", "yes", "on")
+# Modo real por padrão: só volta a simular se DRY_RUN=true for definido
+DRY_RUN = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes", "on")
 HL_PRIVATE_KEY = os.getenv("HL_API_PRIVATE_KEY", "").strip()
 HL_ACCOUNT_ADDRESS = os.getenv("HL_ACCOUNT_ADDRESS", "").strip()
 HL_USE_TESTNET = os.getenv("HL_USE_TESTNET", "false").strip().lower() in ("1", "true", "yes", "on")
@@ -59,7 +60,7 @@ state: Dict[str, Any] = {
     "total_fees_est": 0.0,
     "cycles_completed": 0,
     "orders_sent": 0,
-    "last_action": "Aguardando ciclo",
+    "last_action": "Aguardando ciclo real",
     "last_order_response": None,
     "error": None,
 }
@@ -105,7 +106,7 @@ def place_order(exchange: Exchange | None, is_buy: bool, price: float, usd_notio
     side_txt = "BUY" if is_buy else "SELL"
 
     if DRY_RUN:
-        push_log(f"[SIMULAÇÃO] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} (${notional:.2f})")
+        push_log(f"[DRY_RUN] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} (${notional:.2f})")
         return {"status": "dry_run", "side": side_txt, "sz": sz, "px": limit_px, "fee_est": fee_est}
 
     if exchange is None:
@@ -119,7 +120,7 @@ def place_order(exchange: Exchange | None, is_buy: bool, price: float, usd_notio
         order_type={"limit": {"tif": "Ioc"}},
         reduce_only=not is_buy,
     )
-    push_log(f"[REAL] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} -> {order_result}")
+    push_log(f"[LIVE] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} -> {order_result}")
     if isinstance(order_result, dict):
         order_result.setdefault("fee_est", fee_est)
     return order_result
@@ -157,7 +158,7 @@ def run_step(info: Info, exchange: Exchange | None) -> None:
                 "preco": f"${mid:,.1f}",
                 "valor": f"${SLICE_NOTIONAL:.2f}",
                 "fatias": f"{new_slices}/{MAX_OPEN_SLICES}",
-                "status": "SIMULADA" if DRY_RUN else "ENVIADA_REAL",
+                "status": "DRY_RUN" if DRY_RUN else "ORDEM_REAL",
             })
 
     elif rise_pct >= PROFIT_DEFENSE_PCT and state["open_slices"] > 0:
@@ -181,7 +182,7 @@ def run_step(info: Info, exchange: Exchange | None) -> None:
                 "preco": f"${mid:,.1f}",
                 "valor": f"${SLICE_NOTIONAL:.2f}",
                 "fatias": f"{state['open_slices']}/{MAX_OPEN_SLICES}",
-                "status": "SIMULADA" if DRY_RUN else "ENVIADA_REAL",
+                "status": "DRY_RUN" if DRY_RUN else "ORDEM_REAL",
             })
 
 
@@ -196,7 +197,7 @@ def calc_unrealized_pnl() -> float:
 
 @app.get("/", response_class=HTMLResponse)
 def painel() -> str:
-    modo_txt = "SIMULAÇÃO (DRY_RUN=true)" if state["dry_run"] else "MODO REAL (DRY_RUN=false)"
+    modo_txt = "DRY_RUN (OFF)" if state["dry_run"] else "MODO REAL ATIVO"
     modo_cor = "#f59e0b" if state["dry_run"] else "#22c55e"
     exposicao_atual = state["open_slices"] * state["slice_notional"]
     teto_exposicao = min(state["bankroll_usd"] * state["max_leverage"], state["max_open_slices"] * state["slice_notional"])
@@ -219,9 +220,9 @@ def painel() -> str:
         f"<td>{t['status']}</td>"
         f"</tr>"
         for t in list(trades_history)
-    ) or "<tr><td colspan='7' style='color:#64748b;text-align:center;padding:14px'>Nenhuma operação registrada ainda</td></tr>"
+    ) or "<tr><td colspan='7' style='color:#64748b;text-align:center;padding:14px'>Nenhuma operação real executada ainda</td></tr>"
 
-    logs_html = "<br>".join(list(logs_history)) if logs_history else "<span style='color:#64748b'>Aguardando eventos...</span>"
+    logs_html = "<br>".join(list(logs_history)) if logs_history else "<span style='color:#64748b'>Aguardando eventos ao vivo...</span>"
 
     return f"""
     <!DOCTYPE html>
@@ -239,7 +240,7 @@ def painel() -> str:
         .header h1 {{ font-size: 22px; font-weight: 800; color: #f8fafc; }}
         .subbar {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #94a3b8; margin-bottom: 14px; }}
         .pill {{ padding: 4px 10px; border-radius: 6px; font-weight: 700; background: #0f172a; border: 1px solid {modo_cor}; color: {modo_cor}; }}
-        .strip {{ background: #0f172a; border: 1px solid #1e293b; border-left: 3px solid #38bdf8; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #cbd5e1; margin-bottom: 14px; }}
+        .strip {{ background: #0f172a; border: 1px solid #1e293b; border-left: 3px solid #22c55e; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #cbd5e1; margin-bottom: 14px; }}
         .cards-5 {{ display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }}
         .cards-4 {{ display: grid; grid-template-columns: repeat(4, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }}
         @media (max-width: 900px) {{ .cards-5, .cards-4 {{ grid-template-columns: repeat(2, 1fr); }} }}
