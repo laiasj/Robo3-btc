@@ -3,7 +3,7 @@ import time
 import logging
 import threading
 from collections import deque
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -36,10 +36,10 @@ HL_USE_TESTNET = os.getenv("HL_USE_TESTNET", "false").strip().lower() in ("1", "
 
 BASE_URL = constants.TESTNET_API_URL if HL_USE_TESTNET else constants.MAINNET_API_URL
 
-app = FastAPI(title="Painel Robô 3 - BTC")
+app = FastAPI(title="Robô 3 — Hyperliquid BTC")
 
-logs_history: deque = deque(maxlen=25)
-trades_history: deque = deque(maxlen=20)
+logs_history: deque = deque(maxlen=30)
+trades_history: deque = deque(maxlen=25)
 
 state: Dict[str, Any] = {
     "coin": COIN,
@@ -58,6 +58,7 @@ state: Dict[str, Any] = {
     "realized_pnl_gross": 0.0,
     "total_fees_est": 0.0,
     "cycles_completed": 0,
+    "orders_sent": 0,
     "last_action": "Aguardando ciclo",
     "last_order_response": None,
     "error": None,
@@ -66,12 +67,11 @@ state: Dict[str, Any] = {
 
 def push_log(msg: str) -> None:
     stamp = time.strftime("%H:%M:%S")
-    entry = f"[{stamp}] {msg}"
-    logs_history.appendleft(entry)
+    logs_history.appendleft(f"[{stamp}] {msg}")
     logger.info(msg)
 
 
-def build_exchange_client() -> Optional[Exchange]:
+def build_exchange_client() -> Exchange:
     if not HL_PRIVATE_KEY or not HL_ACCOUNT_ADDRESS:
         raise ValueError("Defina HL_API_PRIVATE_KEY e HL_ACCOUNT_ADDRESS nas variáveis de ambiente.")
     wallet = Account.from_key(HL_PRIVATE_KEY)
@@ -85,7 +85,7 @@ def get_mid_price(info: Info, coin: str) -> float:
     return float(mids[coin])
 
 
-def place_order(exchange: Optional[Exchange], is_buy: bool, price: float, usd_notional: float) -> Dict[str, Any]:
+def place_order(exchange: Exchange | None, is_buy: bool, price: float, usd_notional: float) -> Dict[str, Any]:
     notional = max(usd_notional, MIN_ORDER_NOTIONAL)
     max_notional_by_leverage = BANKROLL_USD * MAX_LEVERAGE
     max_notional_by_slices = MAX_OPEN_SLICES * SLICE_NOTIONAL
@@ -102,17 +102,11 @@ def place_order(exchange: Optional[Exchange], is_buy: bool, price: float, usd_no
 
     limit_px = round(price * (1.0015 if is_buy else 0.9985), 1)
     fee_est = (sz * limit_px) * FEE_RATE_PER_SIDE
+    side_txt = "BUY" if is_buy else "SELL"
 
     if DRY_RUN:
-        side_txt = "BUY" if is_buy else "SELL"
-        push_log(f"[DRY_RUN] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} (${notional:.2f})")
-        return {
-            "status": "dry_run",
-            "side": side_txt,
-            "sz": sz,
-            "px": limit_px,
-            "fee_est": fee_est,
-        }
+        push_log(f"[SIMULAÇÃO] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} (${notional:.2f})")
+        return {"status": "dry_run", "side": side_txt, "sz": sz, "px": limit_px, "fee_est": fee_est}
 
     if exchange is None:
         raise RuntimeError("Cliente Exchange não inicializado para modo real.")
@@ -125,13 +119,13 @@ def place_order(exchange: Optional[Exchange], is_buy: bool, price: float, usd_no
         order_type={"limit": {"tif": "Ioc"}},
         reduce_only=not is_buy,
     )
-    push_log(f"[LIVE] Ordem {'BUY' if is_buy else 'SELL'} enviada: {order_result}")
+    push_log(f"[REAL] {side_txt} {COIN} sz={sz} @ ${limit_px:,.1f} -> {order_result}")
     if isinstance(order_result, dict):
         order_result.setdefault("fee_est", fee_est)
     return order_result
 
 
-def run_step(info: Info, exchange: Optional[Exchange]) -> None:
+def run_step(info: Info, exchange: Exchange | None) -> None:
     mid = get_mid_price(info, COIN)
     state["last_mid_price"] = mid
     state["error"] = None
@@ -154,6 +148,7 @@ def run_step(info: Info, exchange: Optional[Exchange]) -> None:
             state["avg_entry_price"] = ((prev_avg * prev_slices) + mid) / new_slices
             state["open_slices"] = new_slices
             state["anchor_price"] = mid
+            state["orders_sent"] += 1
             state["total_fees_est"] += float(res.get("fee_est", SLICE_NOTIONAL * FEE_RATE_PER_SIDE))
             state["last_action"] = f"BUY fatia #{new_slices} (${SLICE_NOTIONAL:.0f}) @ ${mid:,.1f}"
             trades_history.appendleft({
@@ -162,7 +157,7 @@ def run_step(info: Info, exchange: Optional[Exchange]) -> None:
                 "preco": f"${mid:,.1f}",
                 "valor": f"${SLICE_NOTIONAL:.2f}",
                 "fatias": f"{new_slices}/{MAX_OPEN_SLICES}",
-                "modo": "SIM" if DRY_RUN else "REAL",
+                "status": "SIMULADA" if DRY_RUN else "ENVIADA_REAL",
             })
 
     elif rise_pct >= PROFIT_DEFENSE_PCT and state["open_slices"] > 0:
@@ -175,17 +170,18 @@ def run_step(info: Info, exchange: Optional[Exchange]) -> None:
             state["total_fees_est"] += float(res.get("fee_est", SLICE_NOTIONAL * FEE_RATE_PER_SIDE))
             state["open_slices"] -= 1
             state["cycles_completed"] += 1
+            state["orders_sent"] += 1
             if state["open_slices"] == 0:
                 state["avg_entry_price"] = None
             state["anchor_price"] = mid
-            state["last_action"] = f"SELL defesa @ ${mid:,.1f} (restam {state['open_slices']} fatias)"
+            state["last_action"] = f"SELL defesa @ ${mid:,.1f} (restam {state['open_slices']})"
             trades_history.appendleft({
                 "hora": time.strftime("%H:%M:%S"),
                 "lado": "SELL",
                 "preco": f"${mid:,.1f}",
                 "valor": f"${SLICE_NOTIONAL:.2f}",
                 "fatias": f"{state['open_slices']}/{MAX_OPEN_SLICES}",
-                "modo": "SIM" if DRY_RUN else "REAL",
+                "status": "SIMULADA" if DRY_RUN else "ENVIADA_REAL",
             })
 
 
@@ -195,44 +191,37 @@ def calc_unrealized_pnl() -> float:
     slices = state["open_slices"]
     if mid is None or avg is None or slices <= 0:
         return 0.0
-    exposure = slices * SLICE_NOTIONAL
-    return ((mid - avg) / avg) * exposure
+    return ((mid - avg) / avg) * (slices * SLICE_NOTIONAL)
 
 
 @app.get("/", response_class=HTMLResponse)
 def painel() -> str:
-    modo_label = "SIMULAÇÃO (DRY_RUN=true)" if state["dry_run"] else "MODO REAL (DRY_RUN=false)"
-    modo_cor = "#f59e0b" if state["dry_run"] else "#10b981"
+    modo_txt = "SIMULAÇÃO (DRY_RUN=true)" if state["dry_run"] else "MODO REAL (DRY_RUN=false)"
+    modo_cor = "#f59e0b" if state["dry_run"] else "#22c55e"
     exposicao_atual = state["open_slices"] * state["slice_notional"]
     teto_exposicao = min(state["bankroll_usd"] * state["max_leverage"], state["max_open_slices"] * state["slice_notional"])
-    margem_usada = exposicao_atual / state["max_leverage"] if state["max_leverage"] > 0 else 0.0
-    margem_livre = max(0.0, state["bankroll_usd"] - margem_usada)
-
     unrealized = calc_unrealized_pnl()
     net_realized = state["realized_pnl_gross"] - state["total_fees_est"]
-    total_pnl_est = net_realized + unrealized
+    total_pnl = net_realized + unrealized
 
     preco_txt = f"${state['last_mid_price']:,.1f}" if state["last_mid_price"] is not None else "—"
     ancora_txt = f"${state['anchor_price']:,.1f}" if state["anchor_price"] is not None else "—"
     medio_txt = f"${state['avg_entry_price']:,.1f}" if state["avg_entry_price"] is not None else "—"
 
-    rows_html = ""
-    for t in list(trades_history):
-        cor_lado = "#34d399" if t["lado"] == "BUY" else "#60a5fa"
-        rows_html += (
-            f"<tr>"
-            f"<td>{t['hora']}</td>"
-            f"<td style='color:{cor_lado};font-weight:700'>{t['lado']}</td>"
-            f"<td>{t['preco']}</td>"
-            f"<td>{t['valor']}</td>"
-            f"<td>{t['fatias']}</td>"
-            f"<td>{t['modo']}</td>"
-            f"</tr>"
-        )
-    if not rows_html:
-        rows_html = "<tr><td colspan='6' style='color:#6b7280;text-align:center'>Nenhuma operação executada ainda</td></tr>"
+    rows_html = "".join(
+        f"<tr>"
+        f"<td>{t['hora']}</td>"
+        f"<td style='color:{'#38bdf8' if t['lado']=='BUY' else '#f472b6'};font-weight:700'>{t['lado']}</td>"
+        f"<td>{COIN}</td>"
+        f"<td>{t['valor']}</td>"
+        f"<td>{t['preco']}</td>"
+        f"<td>{t['fatias']}</td>"
+        f"<td>{t['status']}</td>"
+        f"</tr>"
+        for t in list(trades_history)
+    ) or "<tr><td colspan='7' style='color:#64748b;text-align:center;padding:14px'>Nenhuma operação registrada ainda</td></tr>"
 
-    logs_html = "<br>".join(list(logs_history)) if logs_history else "<span style='color:#6b7280'>Sem logs ainda</span>"
+    logs_html = "<br>".join(list(logs_history)) if logs_history else "<span style='color:#64748b'>Aguardando eventos...</span>"
 
     return f"""
     <!DOCTYPE html>
@@ -241,91 +230,117 @@ def painel() -> str:
       <meta charset="UTF-8">
       <meta name="viewport" content="width=device-width, initial-scale=1.0">
       <meta http-equiv="refresh" content="5">
-      <title>Painel Robô 3 · {COIN}</title>
+      <title>Robô 3 — Hyperliquid {COIN}</title>
       <style>
-        * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }}
-        body {{ background: #070b14; color: #e5e7eb; padding: 18px; }}
-        .wrap {{ max-width: 1120px; margin: 0 auto; }}
-        .top {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }}
-        .title {{ font-size: 22px; font-weight: 800; color: #f9fafb; }}
-        .subtop {{ font-size: 13px; color: #9ca3af; margin-top: 2px; }}
-        .badge {{ padding: 7px 14px; border-radius: 999px; font-size: 12px; font-weight: 800; background: #0f172a; border: 1px solid {modo_cor}; color: {modo_cor}; }}
-        .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 16px; }}
-        .card {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 15px; }}
-        .label {{ font-size: 12px; color: #94a3b8; margin-bottom: 6px; }}
-        .val {{ font-size: 20px; font-weight: 800; color: #f8fafc; }}
-        .sub {{ font-size: 12px; color: #64748b; margin-top: 5px; }}
-        .two-col {{ display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; margin-bottom: 14px; }}
-        @media (max-width: 860px) {{ .two-col {{ grid-template-columns: 1fr; }} }}
-        .box {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 14px; padding: 15px; }}
-        .box-title {{ font-size: 14px; font-weight: 700; color: #f1f5f9; margin-bottom: 10px; }}
-        .row {{ display: flex; justify-content: space-between; padding: 7px 0; border-bottom: 1px solid #1e293b; font-size: 13px; gap: 10px; }}
-        .row:last-child {{ border-bottom: none; }}
-        table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-        th, td {{ padding: 8px 6px; border-bottom: 1px solid #1e293b; text-align: left; }}
-        th {{ color: #94a3b8; font-size: 12px; }}
-        .logs {{ background: #060911; border: 1px solid #1e293b; border-radius: 10px; padding: 10px; font-family: monospace; font-size: 12px; color: #cbd5e1; max-height: 220px; overflow-y: auto; line-height: 1.5; }}
-        .ok {{ color: #34d399; }}
+        * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: Inter, system-ui, -apple-system, sans-serif; }}
+        body {{ background: #070b12; color: #e2e8f0; padding: 18px; }}
+        .container {{ max-width: 1180px; margin: 0 auto; }}
+        .header {{ margin-bottom: 12px; }}
+        .header h1 {{ font-size: 22px; font-weight: 800; color: #f8fafc; }}
+        .subbar {{ display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 12px; color: #94a3b8; margin-bottom: 14px; }}
+        .pill {{ padding: 4px 10px; border-radius: 6px; font-weight: 700; background: #0f172a; border: 1px solid {modo_cor}; color: {modo_cor}; }}
+        .strip {{ background: #0f172a; border: 1px solid #1e293b; border-left: 3px solid #38bdf8; border-radius: 8px; padding: 10px 14px; font-size: 12px; color: #cbd5e1; margin-bottom: 14px; }}
+        .cards-5 {{ display: grid; grid-template-columns: repeat(5, minmax(150px, 1fr)); gap: 10px; margin-bottom: 10px; }}
+        .cards-4 {{ display: grid; grid-template-columns: repeat(4, minmax(170px, 1fr)); gap: 10px; margin-bottom: 14px; }}
+        @media (max-width: 900px) {{ .cards-5, .cards-4 {{ grid-template-columns: repeat(2, 1fr); }} }}
+        .card {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 14px; }}
+        .card-lbl {{ font-size: 11px; color: #94a3b8; margin-bottom: 6px; }}
+        .card-val {{ font-size: 20px; font-weight: 800; color: #f8fafc; }}
+        .card-sub {{ font-size: 11px; color: #64748b; margin-top: 4px; }}
+        .section-title {{ font-size: 15px; font-weight: 700; color: #f1f5f9; margin: 14px 0 8px; }}
+        .table-wrap {{ background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; overflow-x: auto; margin-bottom: 14px; }}
+        table {{ width: 100%; border-collapse: collapse; font-size: 12px; }}
+        th {{ background: #111b2e; color: #94a3b8; font-weight: 700; text-align: left; padding: 10px; border-bottom: 1px solid #1e293b; }}
+        td {{ padding: 9px 10px; border-bottom: 1px solid #162033; color: #e2e8f0; }}
+        .log-box {{ background: #0b101b; border: 1px solid #1e293b; border-radius: 10px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #cbd5e1; max-height: 200px; overflow-y: auto; line-height: 1.55; }}
         .err {{ color: #f87171; }}
+        .ok {{ color: #4ade80; }}
       </style>
     </head>
     <body>
-      <div class="wrap">
-        <div class="top">
-          <div>
-            <div class="title">Painel Robô 3 · {COIN} (Hyperliquid)</div>
-            <div class="subtop">Banca ${state['bankroll_usd']:.2f} · Fatia ${state['slice_notional']:.2f} · Máx. {state['max_open_slices']} fatias · Alav. {state['max_leverage']:.1f}x · Degrau {state['grid_step_pct']*100:.2f}%</div>
-          </div>
-          <div class="badge">{modo_label}</div>
+      <div class="container">
+        <div class="header">
+          <h1>⚡ Robô 3 — Hyperliquid {COIN} Grid (${state['bankroll_usd']:.0f} Banca · ${state['slice_notional']:.0f} Fatia)</h1>
+        </div>
+        <div class="subbar">
+          <div>Par: {COIN} · Alavancagem: {state['max_leverage']:.1f}x · Degrau: {state['grid_step_pct']*100:.2f}% · Máx. Fatias: {state['max_open_slices']}</div>
+          <div class="pill">{modo_txt}</div>
+        </div>
+        <div class="strip">
+          <b>Status:</b> {state['last_action']} &nbsp;|&nbsp; <b>Preço {COIN}:</b> {preco_txt} &nbsp;|&nbsp; <b>Âncora:</b> {ancora_txt} &nbsp;|&nbsp; <b>Erro:</b> <span class="{'err' if state['error'] else 'ok'}">{state['error'] or 'Nenhum'}</span>
         </div>
 
-        <div class="grid">
+        <div class="cards-5">
           <div class="card">
-            <div class="label">Preço {COIN} / Âncora</div>
-            <div class="val">{preco_txt}</div>
-            <div class="sub">Âncora: {ancora_txt} · Médio: {medio_txt}</div>
-          </div>
-          <div class="card">
-            <div class="label">Fatias & Exposição</div>
-            <div class="val">{state['open_slices']} / {state['max_open_slices']}</div>
-            <div class="sub">Aberta: ${exposicao_atual:.2f} / Teto: ${teto_exposicao:.2f}</div>
+            <div class="card-lbl">Banca / Margem</div>
+            <div class="card-val">${state['bankroll_usd']:.2f}</div>
+            <div class="card-sub">Alav. máx. {state['max_leverage']:.1f}x</div>
           </div>
           <div class="card">
-            <div class="label">Margem & Alavancagem</div>
-            <div class="val">${margem_livre:.2f} livre</div>
-            <div class="sub">Usada: ${margem_usada:.2f} de ${state['bankroll_usd']:.2f} ({state['max_leverage']:.1f}x)</div>
+            <div class="card-lbl">Fatia / Ordem</div>
+            <div class="card-val">${state['slice_notional']:.2f}</div>
+            <div class="card-sub">Mínimo ${state['min_order_notional']:.2f}</div>
           </div>
           <div class="card">
-            <div class="label">PnL Estimado / Ciclos</div>
-            <div class="val">${total_pnl_est:+.2f}</div>
-            <div class="sub">Realizado líq.: ${net_realized:+.2f} · Não real.: ${unrealized:+.2f} · Ciclos: {state['cycles_completed']}</div>
+            <div class="card-lbl">Fatias Abertas</div>
+            <div class="card-val">{state['open_slices']} / {state['max_open_slices']}</div>
+            <div class="card-sub">Degrau {state['grid_step_pct']*100:.2f}%</div>
           </div>
-        </div>
-
-        <div class="two-col">
-          <div class="box">
-            <div class="box-title">Histórico Recente de Ordens</div>
-            <table>
-              <thead>
-                <tr><th>Hora</th><th>Lado</th><th>Preço</th><th>Valor</th><th>Fatias</th><th>Modo</th></tr>
-              </thead>
-              <tbody>{rows_html}</tbody>
-            </table>
+          <div class="card">
+            <div class="card-lbl">Exposição Atual</div>
+            <div class="card-val">${exposicao_atual:.2f}</div>
+            <div class="card-sub">Teto ${teto_exposicao:.2f}</div>
           </div>
-
-          <div class="box">
-            <div class="box-title">Estado do Robô & Diagnóstico</div>
-            <div class="row"><span>Última ação</span><span>{state['last_action']}</span></div>
-            <div class="row"><span>Taxas estimadas</span><span>${state['total_fees_est']:.2f}</span></div>
-            <div class="row"><span>Último retorno API</span><span style="max-width:60%;word-break:break-all">{state['last_order_response'] or '—'}</span></div>
-            <div class="row"><span>Status de erro</span><span class="{'err' if state['error'] else 'ok'}">{state['error'] or 'Nenhum erro'}</span></div>
+          <div class="card">
+            <div class="card-lbl">Ordens / Ciclos</div>
+            <div class="card-val">{state['orders_sent']} / {state['cycles_completed']}</div>
+            <div class="card-sub">Médio {medio_txt}</div>
           </div>
         </div>
 
-        <div class="box">
-          <div class="box-title">Logs ao Vivo</div>
-          <div class="logs">{logs_html}</div>
+        <div class="cards-4">
+          <div class="card">
+            <div class="card-lbl">Preço Atual {COIN}</div>
+            <div class="card-val">{preco_txt}</div>
+            <div class="card-sub">Atualiza a cada {POLL_SECONDS:.0f}s</div>
+          </div>
+          <div class="card">
+            <div class="card-lbl">PnL Realizado Líq.</div>
+            <div class="card-val">${net_realized:+.4f}</div>
+            <div class="card-sub">Taxas est.: ${state['total_fees_est']:.4f}</div>
+          </div>
+          <div class="card">
+            <div class="card-lbl">PnL Não Realizado</div>
+            <div class="card-val">${unrealized:+.4f}</div>
+            <div class="card-sub">Sobre ${exposicao_atual:.2f} aberto</div>
+          </div>
+          <div class="card">
+            <div class="card-lbl">Resultado Total Est.</div>
+            <div class="card-val">${total_pnl:+.4f}</div>
+            <div class="card-sub">Regra 777: 30/35/35 nos lucros</div>
+          </div>
         </div>
+
+        <div class="section-title">Histórico de operações</div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Hora</th>
+                <th>Lado</th>
+                <th>Ativo</th>
+                <th>Valor</th>
+                <th>Preço</th>
+                <th>Fatias</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>{rows_html}</tbody>
+          </table>
+        </div>
+
+        <div class="section-title">Logs ao vivo</div>
+        <div class="log-box">{logs_html}</div>
       </div>
     </body>
     </html>
@@ -340,9 +355,9 @@ def start_loop() -> None:
     if not DRY_RUN and exchange is not None:
         try:
             lev_res = exchange.update_leverage(int(MAX_LEVERAGE), COIN, is_cross=True)
-            push_log(f"Alavancagem {MAX_LEVERAGE}x configurada para {COIN}: {lev_res}")
+            push_log(f"Alavancagem {MAX_LEVERAGE}x ativada para {COIN}: {lev_res}")
         except Exception as exc:
-            push_log(f"Falha ao ajustar alavancagem inicial: {exc}")
+            push_log(f"Erro ao ajustar alavancagem inicial: {exc}")
 
     def loop() -> None:
         while True:
@@ -350,7 +365,7 @@ def start_loop() -> None:
                 run_step(info, exchange)
             except Exception as exc:
                 state["error"] = str(exc)
-                push_log(f"Erro no ciclo do robô: {exc}")
+                push_log(f"Erro no ciclo: {exc}")
             time.sleep(POLL_SECONDS)
 
     threading.Thread(target=loop, daemon=True).start()
