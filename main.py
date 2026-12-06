@@ -153,7 +153,72 @@ class BotState:
         if len(self.recent_events) > max_items:
             del self.recent_events[:-max_items]
 
+   def calc_rsi(values: List[float], period: int = 14) -> Optional[float]:
+    if len(values) < period + 1:
+        return None
+    gains = 0.0
+    losses = 0.0
+    for i in range(-period, 0):
+        diff = values[i] - values[i - 1]
+        if diff >= 0:
+            gains += diff
+        else:
+            losses += abs(diff)
+    if losses == 0:
+        return 100.0
+    rs = (gains / period) / (losses / period)
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
 
+
+def calc_trend_strength(values: List[float], period: int = 14) -> Optional[float]:
+    if len(values) < period + 1:
+        return None
+    window = values[-(period + 1):]
+    net_move = abs(window[-1] - window[0])
+    total_path = sum(abs(window[i] - window[i - 1]) for i in range(1, len(window)))
+    if total_path == 0:
+        return 0.0
+    return round((net_move / total_path) * 100.0, 2)
+
+
+def evaluate_anchor_signal(
+    price: float,
+    anchor: Optional[float],
+    hist: List[float],
+    ema_fast: Optional[float],
+    ema_mid: Optional[float],
+    bb_pct_b: Optional[float],
+    atr_pct: Optional[float],
+) -> Dict[str, Any]:
+    rsi = calc_rsi(hist, 14)
+    efficiency = calc_trend_strength(hist, 14)
+    slope_pct = ((hist[-1] - hist[-5]) / hist[-5] * 100.0) if len(hist) >= 5 and hist[-5] > 0 else 0.0
+
+    if anchor is None or anchor <= 0 or ema_fast is None or ema_mid is None:
+        return {"action": "NEUTRO", "rsi": rsi, "trend_eff": efficiency, "slope_pct": round(slope_pct, 4)}
+
+    is_exhausted_top = (rsi is not None and rsi >= 74.0) or (bb_pct_b is not None and bb_pct_b > 1.05)
+    is_strong_up = (ema_fast > ema_mid) and (slope_pct > 0.08) and (efficiency is not None and efficiency >= 35.0)
+    is_strong_down = (ema_fast < ema_mid) and (slope_pct < -0.08) and (efficiency is not None and efficiency >= 35.0)
+    is_sideways = (efficiency is not None and efficiency < 22.0) and (atr_pct is not None and atr_pct < 0.05)
+
+    if is_exhausted_top:
+        action = "SEGURA_ESTICADO"
+    elif is_strong_down:
+        action = "TRAVA_QUEDA"
+    elif is_strong_up:
+        action = "ACOMPANHA_ALTA"
+    elif is_sideways:
+        action = "LATERAL_COMPRIMIDO"
+    else:
+        action = "NEUTRO"
+
+    return {
+        "action": action,
+        "rsi": rsi,
+        "trend_eff": efficiency,
+        "slope_pct": round(slope_pct, 4),
+    }
 def calc_ema(values: List[float], period: int) -> Optional[float]:
     if not values or period <= 0:
         return None
@@ -546,10 +611,20 @@ class BtcDCAGridEngine:
         price = market["price"]
         source = market["source"]
         turning_down = bool(market["momentum_turning_down"])
-
-        if self.state.last_anchor_price is None:
-            self.state.last_anchor_price = price
-
+     ind = self.state.last_indicators
+     anchor_info = evaluate_anchor_signal(
+         price=price,
+         anchor=self.state.last_anchor_price,
+         hist=self.state.price_history,
+         ema_fast=ind.get("ema_fast"),
+         ema_mid=ind.get("ema_mid"),
+         bb_pct_b=ind.get("bb_percent_b"),
+         atr_pct=ind.get("atr_pct"),
+     )
+     if anchor_info["action"] == "ACOMPANHA_ALTA" and len(self.state.slices) == 0:
+         if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
+          self.state.last_anchor_price = price
+        
         self._evaluate_exits(price=price, momentum_turning_down=turning_down, source=source)
 
         if self._can_open_new_slice(price=price, now=now):
