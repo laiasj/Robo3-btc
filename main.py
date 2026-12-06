@@ -340,9 +340,9 @@ class BtcDCAGridEngine:
 
     def fetch_simulated_price(self) -> float:
         self._sim_step += 1
-        base_price = 90000.0
-        wave = math.sin(self._sim_step * 0.12) * 1800.0
-        ripple = math.cos(self._sim_step * 0.45) * 260.0
+        base_price = self.state.price_history[-1] if self.state.price_history else 90000.0
+        wave = math.sin(self._sim_step * 0.12) * (base_price * 0.002)
+        ripple = math.cos(self._sim_step * 0.45) * (base_price * 0.0005)
         return round(base_price + wave + ripple, 4)
 
     def _compute_composite_score(
@@ -482,8 +482,9 @@ class BtcDCAGridEngine:
         sz = round(notional_usd / price, 5)
         if sz <= 0 or (sz * price) < self.cfg.min_order_notional:
             raise ValueError("Tamanho da ordem inválido ou abaixo do mínimo de $10.")
-        limit_px = round(price * (1.0015 if is_buy else 0.9985), 1)
-        return self.exchange.order(
+        raw_px = price * (1.0015 if is_buy else 0.9985)
+        limit_px = float(round(raw_px))
+        res = self.exchange.order(
             name=self.cfg.symbol,
             is_buy=is_buy,
             sz=sz,
@@ -491,6 +492,16 @@ class BtcDCAGridEngine:
             order_type={"limit": {"tif": "Ioc"}},
             reduce_only=reduce_only,
         )
+        statuses = (
+            res.get("response", {})
+            .get("data", {})
+            .get("statuses", [])
+            if isinstance(res, dict)
+            else []
+        )
+        if statuses and isinstance(statuses[0], dict) and statuses[0].get("error"):
+            raise RuntimeError(f"Ordem rejeitada pela Hyperliquid: {statuses[0]['error']} | resp={res}")
+        return res
 
     def _can_open_new_slice(self, price: float, now: float) -> bool:
         if self.state.cash_pnl_usd <= -abs(self.cfg.max_cycle_drawdown_usd):
@@ -538,8 +549,20 @@ class BtcDCAGridEngine:
     def _open_slice(self, price: float, now: float, source: str) -> None:
         sz = round(self.cfg.slice_notional / price, 5)
         if not self.cfg.dry_run:
-            api_res = self._send_real_order(is_buy=True, price=price, notional_usd=self.cfg.slice_notional, reduce_only=False)
-            logger.info("Resposta ordem real BUY: %s", api_res)
+            try:
+                api_res = self._send_real_order(
+                    is_buy=True,
+                    price=price,
+                    notional_usd=self.cfg.slice_notional,
+                    reduce_only=False,
+                )
+                logger.info("Resposta ordem real BUY: %s", api_res)
+            except Exception as exc:
+                err_msg = f"Falha ordem real BUY @ {price:.2f}: {exc}"
+                self.state.last_block_reason = str(exc)
+                self.state.record_event(err_msg, self.cfg.max_history_items)
+                logger.warning(err_msg)
+                return
 
         s = GridSlice(
             slice_id=self._next_slice_id,
@@ -583,8 +606,20 @@ class BtcDCAGridEngine:
 
             if (hit_full_tp or hit_early_exit) and net_usd >= self.cfg.min_net_profit_per_slice_usd:
                 if not self.cfg.dry_run:
-                    api_res = self._send_real_order(is_buy=False, price=price, notional_usd=s.notional_usd, reduce_only=True)
-                    logger.info("Resposta ordem real SELL: %s", api_res)
+                    try:
+                        api_res = self._send_real_order(
+                            is_buy=False,
+                            price=price,
+                            notional_usd=s.notional_usd,
+                            reduce_only=True,
+                        )
+                        logger.info("Resposta ordem real SELL: %s", api_res)
+                    except Exception as exc:
+                        err_msg = f"Falha ordem real SELL #{s.slice_id} @ {price:.2f}: {exc}"
+                        self.state.record_event(err_msg, self.cfg.max_history_items)
+                        logger.warning(err_msg)
+                        remaining.append(s)
+                        continue
 
                 self.state.cash_pnl_usd += net_usd
                 self.state.realized_fees_usd += fee_usd
