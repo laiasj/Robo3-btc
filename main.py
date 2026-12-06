@@ -153,7 +153,8 @@ class BotState:
         if len(self.recent_events) > max_items:
             del self.recent_events[:-max_items]
 
-   def calc_rsi(values: List[float], period: int = 14) -> Optional[float]:
+
+def calc_rsi(values: List[float], period: int = 14) -> Optional[float]:
     if len(values) < period + 1:
         return None
     gains = 0.0
@@ -219,6 +220,8 @@ def evaluate_anchor_signal(
         "trend_eff": efficiency,
         "slope_pct": round(slope_pct, 4),
     }
+
+
 def calc_ema(values: List[float], period: int) -> Optional[float]:
     if not values or period <= 0:
         return None
@@ -611,20 +614,24 @@ class BtcDCAGridEngine:
         price = market["price"]
         source = market["source"]
         turning_down = bool(market["momentum_turning_down"])
-     ind = self.state.last_indicators
-     anchor_info = evaluate_anchor_signal(
-         price=price,
-         anchor=self.state.last_anchor_price,
-         hist=self.state.price_history,
-         ema_fast=ind.get("ema_fast"),
-         ema_mid=ind.get("ema_mid"),
-         bb_pct_b=ind.get("bb_percent_b"),
-         atr_pct=ind.get("atr_pct"),
-     )
-     if anchor_info["action"] == "ACOMPANHA_ALTA" and len(self.state.slices) == 0:
-         if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
-          self.state.last_anchor_price = price
-        
+
+        if self.state.last_anchor_price is None:
+            self.state.last_anchor_price = price
+
+        ind = self.state.last_indicators
+        anchor_info = evaluate_anchor_signal(
+            price=price,
+            anchor=self.state.last_anchor_price,
+            hist=self.state.price_history,
+            ema_fast=ind.get("ema_fast"),
+            ema_mid=ind.get("ema_mid"),
+            bb_pct_b=ind.get("bb_percent_b"),
+            atr_pct=ind.get("atr_pct"),
+        )
+        if anchor_info["action"] == "ACOMPANHA_ALTA" and len(self.state.slices) == 0:
+            if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
+                self.state.last_anchor_price = price
+
         self._evaluate_exits(price=price, momentum_turning_down=turning_down, source=source)
 
         if self._can_open_new_slice(price=price, now=now):
