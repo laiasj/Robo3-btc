@@ -56,6 +56,16 @@ def parse_bool(env_name: str, default: bool) -> bool:
     return default
 
 
+def calc_valid_sz(price: float, notional_usd: float, min_notional: float) -> float:
+    if price <= 0:
+        return 0.0
+    target_notional = max(notional_usd, min_notional)
+    sz = math.ceil((target_notional / price) * 100000.0) / 100000.0
+    while (sz * price) < min_notional:
+        sz = round(sz + 0.00001, 5)
+    return round(sz, 5)
+
+
 @dataclass
 class BotConfig:
     symbol: str = "BTC"
@@ -479,7 +489,7 @@ class BtcDCAGridEngine:
     def _send_real_order(self, is_buy: bool, price: float, notional_usd: float, reduce_only: bool) -> Dict[str, Any]:
         if self.exchange is None:
             raise RuntimeError("Cliente Exchange não inicializado.")
-        sz = round(notional_usd / price, 5)
+        sz = calc_valid_sz(price=price, notional_usd=notional_usd, min_notional=self.cfg.min_order_notional)
         if sz <= 0 or (sz * price) < self.cfg.min_order_notional:
             raise ValueError("Tamanho da ordem inválido ou abaixo do mínimo de $10.")
         raw_px = price * (1.0015 if is_buy else 0.9985)
@@ -547,7 +557,8 @@ class BtcDCAGridEngine:
         return True
 
     def _open_slice(self, price: float, now: float, source: str) -> None:
-        sz = round(self.cfg.slice_notional / price, 5)
+        sz = calc_valid_sz(price=price, notional_usd=self.cfg.slice_notional, min_notional=self.cfg.min_order_notional)
+        actual_notional = round(sz * price, 4)
         if not self.cfg.dry_run:
             try:
                 api_res = self._send_real_order(
@@ -567,7 +578,7 @@ class BtcDCAGridEngine:
         s = GridSlice(
             slice_id=self._next_slice_id,
             entry_price=price,
-            notional_usd=self.cfg.slice_notional,
+            notional_usd=actual_notional,
             size_coin=sz,
             opened_at=now,
         )
