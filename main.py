@@ -101,7 +101,7 @@ class BotConfig:
     cooldown_seconds: int = 30
     max_cycle_drawdown_usd: float = 16.00
     min_free_margin_usd: float = 100.00
-    loop_sleep_seconds: int = 5
+    loop_sleep_seconds: int = 10
     max_history_items: int = 200
     max_price_history: int = 250
 
@@ -123,6 +123,7 @@ class GridSlice:
 
 @dataclass
 class BotState:
+    emergency_paused: bool = False
     cash_pnl_usd: float = 0.0
     realized_fees_usd: float = 0.0
     total_buys: int = 0
@@ -280,6 +281,7 @@ class BtcDCAGridEngine:
         self._next_slice_id = 1
         self._sim_step = 0
         self.exchange: Optional[Exchange] = None
+        self._rate_limit_backoff: float = 5.0
 
     @property
     def max_notional_allowed(self) -> float:
@@ -303,6 +305,15 @@ class BtcDCAGridEngine:
 
     def score_in_entry_band(self) -> bool:
         return self.cfg.entry_score_min <= self.state.composite_score <= self.cfg.entry_score_max
+
+    def set_emergency_pause(self, paused: bool) -> None:
+        self.state.emergency_paused = paused
+        if paused:
+            self.state.last_block_reason = "PAUSA DE EMERGÊNCIA ATIVA"
+            self.state.record_event("EMERGÊNCIA: Novas compras travadas pelo botão do painel.", self.cfg.max_history_items)
+        else:
+            self.state.last_block_reason = None
+            self.state.record_event("RETOMADA: Pausa de emergência desativada.", self.cfg.max_history_items)
 
     def _build_exchange(self) -> Exchange:
         if not self.cfg.hl_private_key or not self.cfg.hl_account_address:
@@ -340,17 +351,21 @@ class BtcDCAGridEngine:
                 return None
             mid = (best_bid + best_ask) / 2.0
             spread_pct = ((best_ask - best_bid) / mid) * 100.0
+            self._rate_limit_backoff = 5.0
             return {
                 "price": round(mid, 4),
                 "spread_pct": round(spread_pct, 4),
             }
         except Exception as exc:
+            if "429" in str(exc):
+                self._rate_limit_backoff = min(self._rate_limit_backoff * 1.5, 45.0)
+                time.sleep(min(self._rate_limit_backoff, 10.0))
             logger.debug("Falha ao consultar l2Book (%s): %s", self.cfg.symbol, exc)
             return None
 
     def fetch_simulated_price(self) -> float:
         self._sim_step += 1
-        base_price = self.state.price_history[-1] if self.state.price_history else 90000.0
+        base_price = self.state.price_history[-1] if self.state.price_history else 47500.0
         wave = math.sin(self._sim_step * 0.12) * (base_price * 0.002)
         ripple = math.cos(self._sim_step * 0.45) * (base_price * 0.0005)
         return round(base_price + wave + ripple, 4)
@@ -494,14 +509,21 @@ class BtcDCAGridEngine:
             raise ValueError("Tamanho da ordem inválido ou abaixo do mínimo de $10.")
         raw_px = price * (1.0015 if is_buy else 0.9985)
         limit_px = float(round(raw_px))
-        res = self.exchange.order(
-            name=self.cfg.symbol,
-            is_buy=is_buy,
-            sz=sz,
-            limit_px=limit_px,
-            order_type={"limit": {"tif": "Ioc"}},
-            reduce_only=reduce_only,
-        )
+        try:
+            res = self.exchange.order(
+                name=self.cfg.symbol,
+                is_buy=is_buy,
+                sz=sz,
+                limit_px=limit_px,
+                order_type={"limit": {"tif": "Ioc"}},
+                reduce_only=reduce_only,
+            )
+        except Exception as exc:
+            if "429" in str(exc):
+                self._rate_limit_backoff = min(self._rate_limit_backoff * 1.5, 45.0)
+                time.sleep(min(self._rate_limit_backoff, 10.0))
+            raise
+        self._rate_limit_backoff = 5.0
         statuses = (
             res.get("response", {})
             .get("data", {})
@@ -514,6 +536,10 @@ class BtcDCAGridEngine:
         return res
 
     def _can_open_new_slice(self, price: float, now: float) -> bool:
+        if self.state.emergency_paused:
+            self.state.last_block_reason = "PAUSA DE EMERGÊNCIA ATIVA"
+            return False
+
         if self.state.cash_pnl_usd <= -abs(self.cfg.max_cycle_drawdown_usd):
             self.state.last_block_reason = f"Trava perda global (-${abs(self.cfg.max_cycle_drawdown_usd):.2f})"
             return False
@@ -720,7 +746,7 @@ def _create_bot_config() -> BotConfig:
         cooldown_seconds=5 if fast_test else parse_int("COOLDOWN_SECONDS", 30),
         max_cycle_drawdown_usd=parse_float("MAX_CYCLE_DRAWDOWN_USD", 16.00),
         min_free_margin_usd=parse_float("MIN_FREE_MARGIN_USD", 100.00),
-        loop_sleep_seconds=1 if fast_test else parse_int("LOOP_SLEEP_SECONDS", 5),
+        loop_sleep_seconds=1 if fast_test else parse_int("LOOP_SLEEP_SECONDS", 10),
         max_history_items=parse_int("MAX_HISTORY_ITEMS", 200),
         max_price_history=parse_int("MAX_PRICE_HISTORY", 250),
         hl_private_key=(os.getenv("HL_API_PRIVATE_KEY") or "").strip().strip("'").strip('"'),
@@ -729,7 +755,7 @@ def _create_bot_config() -> BotConfig:
     )
 
 
-app = FastAPI(title="BTC DCA + Grid Bot", version="1.4.0")
+app = FastAPI(title="BTC DCA + Grid Bot", version="1.5.0")
 
 config = _create_bot_config()
 engine = BtcDCAGridEngine(config)
@@ -768,6 +794,20 @@ async def health() -> Dict[str, Any]:
     return {"ok": True, "worker_alive": bool(_worker_thread and _worker_thread.is_alive())}
 
 
+@app.post("/api/emergency/pause")
+async def emergency_pause() -> Dict[str, Any]:
+    ensure_engine_started()
+    engine.set_emergency_pause(True)
+    return {"ok": True, "emergency_paused": True}
+
+
+@app.post("/api/emergency/resume")
+async def emergency_resume() -> Dict[str, Any]:
+    ensure_engine_started()
+    engine.set_emergency_pause(False)
+    return {"ok": True, "emergency_paused": False}
+
+
 @app.get("/status")
 @app.get("/api/status")
 async def status() -> Dict[str, Any]:
@@ -796,6 +836,7 @@ async def status() -> Dict[str, Any]:
         "service": "online",
         "worker_alive": bool(_worker_thread and _worker_thread.is_alive()),
         "uptime_seconds": int(time.time() - _started_at),
+        "emergency_paused": engine.state.emergency_paused,
         "symbol": config.symbol,
         "dry_run": config.dry_run,
         "grid_step_pct": config.grid_step_pct,
@@ -891,6 +932,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       max-height: 260px; overflow-y: auto; line-height: 1.55;
     }
     .log-line { padding: 3px 0; border-bottom: 1px solid #111827; }
+    .footer-emergency {
+      margin-top: 28px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: #0f131c;
+      border: 1px dashed #374151;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .btn-emerg {
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid #991b1b;
+      background: #450a0a;
+      color: #fecaca;
+    }
+    .btn-resume {
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid #065f46;
+      background: #064e3b;
+      color: #a7f3d0;
+    }
   </style>
 </head>
 <body>
@@ -992,9 +1065,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <h2>Histórico Recente de Execuções</h2>
       <div class="logs" id="logs">Carregando eventos...</div>
     </div>
+
+    <div class="footer-emergency">
+      <div>
+        <div style="font-size:0.82rem; font-weight:600; color:#9ca3af;">Controle de Emergência (Rodapé)</div>
+        <div class="sub" id="emerg-status">Operação normal — novas compras liberadas conforme regras do grid.</div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn-emerg" id="btn-pause" onclick="toggleEmergency(true)">Travar Compras Agora</button>
+        <button class="btn-resume" id="btn-resume" onclick="toggleEmergency(false)" style="display:none;">Retomar Compras</button>
+      </div>
+    </div>
   </div>
 
   <script>
+    async function toggleEmergency(pause) {
+      const msg = pause
+        ? 'Confirmar PAUSA DE EMERGÊNCIA? O robô vai travar novas compras imediatamente.'
+        : 'Confirmar RETOMADA das compras conforme as regras do grid?';
+      if (!confirm(msg)) return;
+      try {
+        const url = pause ? '/api/emergency/pause' : '/api/emergency/resume';
+        await fetch(url, { method: 'POST' });
+        await refreshDashboard();
+      } catch (err) {
+        alert('Falha ao acionar controle de emergência: ' + err);
+      }
+    }
+
     async function refreshDashboard() {
       try {
         const res = await fetch('/api/status');
@@ -1007,6 +1105,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('max-dd').textContent = Number(d.max_cycle_drawdown_usd ?? 16).toFixed(2);
         document.getElementById('band-range').textContent = `${Number(d.entry_score_min).toFixed(0)}–${Number(d.entry_score_max).toFixed(0)}`;
         document.getElementById('block-reason').textContent = d.last_block_reason || 'Liberado';
+
+        const emergStatus = document.getElementById('emerg-status');
+        const btnPause = document.getElementById('btn-pause');
+        const btnResume = document.getElementById('btn-resume');
+        if (d.emergency_paused) {
+          emergStatus.textContent = 'PAUSA DE EMERGÊNCIA ATIVA — Novas compras bloqueadas.';
+          emergStatus.style.color = '#f87171';
+          btnPause.style.display = 'none';
+          btnResume.style.display = 'inline-block';
+        } else {
+          emergStatus.textContent = 'Operação normal — novas compras liberadas conforme regras do grid.';
+          emergStatus.style.color = '#6b7280';
+          btnPause.style.display = 'inline-block';
+          btnResume.style.display = 'none';
+        }
 
         const score = Number(d.composite_score || 0);
         document.getElementById('score-val').textContent = `${score.toFixed(1)} / 100`;
