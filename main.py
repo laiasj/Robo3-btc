@@ -71,11 +71,11 @@ class BotConfig:
     symbol: str = "BTC"
     dry_run: bool = False
     use_live_price_feed: bool = True
-    bankroll_usd: float = 200.0
+    bankroll_usd: float = 108.0
     max_leverage: float = 2.0
     min_order_notional: float = 10.0
     slice_notional: float = 10.0
-    max_open_slices: int = 30
+    max_open_slices: int = 8
 
     # Parâmetros do grid e defesa
     grid_step_pct: float = 0.008
