@@ -80,7 +80,7 @@ class BotConfig:
     # Parâmetros do grid e defesa
     grid_step_pct: float = 0.008
     take_profit_pct: float = 0.030
-    early_exit_min_profit_pct: float = 0.008
+    early_exit_min_profit_pct: float = 0.015
 
     # Faixa do índice composto (0 a 100; entrada liberada de 80 a 100)
     entry_score_min: float = 80.0
@@ -622,6 +622,7 @@ class BtcDCAGridEngine:
         )
         self.state.record_event(msg, self.cfg.max_history_items)
         logger.info(msg)
+
     def _is_strong_uptrend(self, price: float) -> bool:
         ind = self.state.last_indicators
         ema_fast = ind.get("ema_fast")
@@ -639,50 +640,6 @@ class BtcDCAGridEngine:
         not_exhausted = (bb_pct_b is None) or (bb_pct_b <= 0.92)
         return ema_bullish and slope_ok and not_exhausted
 
-    def _evaluate_exits(self, price: float, momentum_turning_down: bool, source: str) -> None:
-        remaining: List[GridSlice] = []
-        strong_up = self._is_strong_uptrend(price)
-
-        for s in self.state.slices:
-            gross_pct = (price - s.entry_price) / s.entry_price
-            if gross_pct > s.peak_pnl_pct:
-                s.peak_pnl_pct = gross_pct
-
-            gross_usd = s.notional_usd * gross_pct
-            fee_usd = self.round_trip_fee_usd(s.notional_usd)
-            net_usd = gross_usd - fee_usd
-
-            has_min_net = net_usd >= self.cfg.min_net_profit_per_slice_usd
-            hit_full_tp = gross_pct >= self.cfg.take_profit_pct
-
-            weak_after_floor = (
-                gross_pct >= self.cfg.early_exit_min_profit_pct
-                and (momentum_turning_down or not strong_up)
-            )
-            downtrend_lock_profit = momentum_turning_down and (not strong_up) and gross_pct > 0
-
-            if has_min_net and (hit_full_tp or weak_after_floor or downtrend_lock_profit):
-                self.state.cash_pnl_usd += net_usd
-                self.state.realized_fees_usd += fee_usd
-                self.state.total_sells += 1
-
-                if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
-                    self.state.last_anchor_price = price
-
-                reason = "TP" if hit_full_tp else "DEFESA_LUCRO"
-                mode_tag = "SIM_SELL" if self.cfg.dry_run else "LIVE_SELL"
-                msg = (
-                    f"{mode_tag} ({reason}) #{s.slice_id} ({source}) @ {price:.4f} | "
-                    f"Bruto: {gross_pct * 100:.2f}% (${gross_usd:+.4f}) | "
-                    f"Taxa: -${fee_usd:.4f} | Líquido: ${net_usd:+.4f} | "
-                    f"PnL Líquido Acum: ${self.state.cash_pnl_usd:+.2f}"
-                )
-                self.state.record_event(msg, self.cfg.max_history_items)
-                logger.info(msg)
-            else:
-                remaining.append(s)
-
-        self.state.slices = remaining
     def _evaluate_exits(self, price: float, momentum_turning_down: bool, source: str) -> None:
         remaining: List[GridSlice] = []
         for s in self.state.slices:
@@ -797,7 +754,7 @@ def _create_bot_config() -> BotConfig:
         max_open_slices=parse_int("MAX_OPEN_SLICES", 30),
         grid_step_pct=parse_float("GRID_STEP_PCT", 0.008),
         take_profit_pct=parse_float("TAKE_PROFIT_PCT", 0.030),
-        early_exit_min_profit_pct=parse_float("EARLY_EXIT_MIN_PROFIT_PCT", 0.008),
+        early_exit_min_profit_pct=parse_float("EARLY_EXIT_MIN_PROFIT_PCT", 0.015),
         entry_score_min=parse_float("ENTRY_SCORE_MIN", 80.0),
         entry_score_max=parse_float("ENTRY_SCORE_MAX", 100.0),
         require_score_for_entry=parse_bool("REQUIRE_SCORE_FOR_ENTRY", True),
