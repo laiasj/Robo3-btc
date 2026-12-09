@@ -174,6 +174,11 @@ class BotState:
     sniper_buys: int = 0
     sniper_sells: int = 0
     sniper_last_entry_ts: float = 0.0
+    sniper_trend_score: float = 0.0
+    sniper_trend_label: str = "NEUTRO"
+    sniper_trend_eff: Optional[float] = None
+    sniper_slope_pct: float = 0.0
+    sniper_ema_aligned: bool = False
 
     def record_price(self, price: float, max_prices: int = 250) -> None:
         self.price_history.append(price)
@@ -481,6 +486,66 @@ class BtcDCAGridEngine:
         }
         self.state.composite_score = total
         return total
+
+    def _update_sniper_trend_meter(self, price: float, anchor_info: Dict[str, Any]) -> None:
+        """Calcula o medidor próprio de tendência e score do Módulo Sniper (0–100, alvo >= sniper_min_score)."""
+        ind = self.state.last_indicators
+        ema_fast = ind.get("ema_fast")
+        ema_mid = ind.get("ema_mid")
+        bb_pct_b = ind.get("bb_percent_b")
+        eff = anchor_info.get("trend_eff")
+        slope = float(anchor_info.get("slope_pct") or 0.0)
+        action = str(anchor_info.get("action") or "NEUTRO")
+
+        ema_aligned = bool(ema_fast is not None and ema_mid is not None and ema_fast > ema_mid and price >= ema_fast)
+        self.state.sniper_ema_aligned = ema_aligned
+        self.state.sniper_trend_eff = eff
+        self.state.sniper_slope_pct = slope
+
+        # Base no score composto (até 45 pts)
+        base_score = self.state.composite_score * 0.45
+
+        # Alinhamento de tendência EMA 9 > EMA 21 e preço >= EMA 9 (até 25 pts)
+        ema_pts = 0.0
+        if ema_fast is not None and ema_mid is not None and ema_mid > 0:
+            if ema_aligned:
+                ema_pts = 25.0
+            elif ema_fast > ema_mid:
+                ema_pts = 14.0
+            elif price >= ema_mid:
+                ema_pts = 8.0
+
+        # Eficiência de tendência (até 18 pts)
+        eff_pts = 0.0
+        if eff is not None:
+            eff_pts = min(18.0, max(0.0, (eff / max(1.0, self.cfg.sniper_min_trend_eff)) * 14.0))
+            if eff >= self.cfg.sniper_min_trend_eff:
+                eff_pts = min(18.0, eff_pts + 4.0)
+
+        # Impulso/inclinação (até 12 pts)
+        slope_pts = 0.0
+        if slope > 0:
+            slope_pts = min(12.0, max(0.0, (slope / max(0.01, self.cfg.sniper_min_slope_pct)) * 9.0))
+            if slope >= self.cfg.sniper_min_slope_pct:
+                slope_pts = min(12.0, slope_pts + 3.0)
+
+        meter = base_score + ema_pts + eff_pts + slope_pts
+
+        if action in ("TRAVA_QUEDA", "LATERAL_COMPRIMIDO"):
+            meter *= 0.65
+            label = "TRAVA/LATERAL"
+        elif action == "SEGURA_ESTICADO" or (bb_pct_b is not None and bb_pct_b > 0.92):
+            meter *= 0.80
+            label = "ESTICADO"
+        elif ema_aligned and eff is not None and eff >= self.cfg.sniper_min_trend_eff and slope >= self.cfg.sniper_min_slope_pct:
+            label = "FORTE"
+        elif ema_aligned or (eff is not None and eff >= 28.0):
+            label = "EM FORMACAO"
+        else:
+            label = "FRACO/NEUTRO"
+
+        self.state.sniper_trend_score = round(max(0.0, min(100.0, meter)), 1)
+        self.state.sniper_trend_label = label
 
     def _update_indicators(self, spread_pct: Optional[float]) -> bool:
         hist = self.state.price_history
@@ -954,6 +1019,8 @@ class BtcDCAGridEngine:
             bb_pct_b=ind.get("bb_percent_b"),
             atr_pct=ind.get("atr_pct"),
         )
+        self._update_sniper_trend_meter(price=price, anchor_info=anchor_info)
+
         if anchor_info["action"] == "ACOMPANHA_ALTA" and len(self.grid_slices) == 0:
             if self.state.last_anchor_price is None or price > self.state.last_anchor_price:
                 self.state.last_anchor_price = price
@@ -1162,6 +1229,11 @@ async def status() -> Dict[str, Any]:
             "open_slices_count": sniper_open_count,
             "open_notional_usd": round(sniper_open_notional, 2),
             "min_score": config.sniper_min_score,
+            "trend_score": engine.state.sniper_trend_score,
+            "trend_label": engine.state.sniper_trend_label,
+            "trend_eff": engine.state.sniper_trend_eff,
+            "slope_pct": engine.state.sniper_slope_pct,
+            "ema_aligned": engine.state.sniper_ema_aligned,
             "status": engine.state.sniper_status,
             "block_reason": engine.state.sniper_block_reason,
             "cash_pnl_usd": round(engine.state.sniper_cash_pnl_usd, 4),
@@ -1236,6 +1308,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
       gap: 10px; margin-bottom: 12px;
     }
+    .sniper-meter-wrap {
+      background: #111827; border: 1px solid #1f2937; border-radius: 10px;
+      padding: 11px 12px; margin-bottom: 12px;
+    }
+    .sniper-bar-fill {
+      height: 100%; background: linear-gradient(90deg, #6366f1, #f59e0b, #10b981);
+      transition: width 0.3s ease;
+    }
     .sniper-grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
       gap: 12px;
@@ -1305,7 +1385,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     <div class="section" id="score-box">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
-        <h2>Índice Composto de Entrada (Faixa Alvo: <span id="band-range">80–100</span>)</h2>
+        <h2>Índice Composto de Entrada — Grid (Faixa Alvo: <span id="band-range">80–100</span>)</h2>
         <div class="value" id="score-val">0.0 / 100</div>
       </div>
       <div class="bar-wrap">
@@ -1331,6 +1411,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <button class="btn-sniper" id="btn-sn-toggle" onclick="toggleSniper()">Pausar Sniper</button>
         </div>
       </div>
+
+      <div class="sniper-meter-wrap">
+        <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
+          <div class="label" style="margin-bottom:0;">Medidor de Tendência & Score Sniper (Alvo ≥ <strong id="sn-meter-target">90</strong> • Tendência: <strong id="sn-trend-label">NEUTRO</strong>)</div>
+          <div style="font-size:1.05rem; font-weight:700; color:#f9fafb;" id="sn-meter-val">0.0 / 100</div>
+        </div>
+        <div class="bar-wrap" style="height:10px; margin-top:8px;">
+          <div class="sniper-bar-fill" id="sn-meter-bar" style="width: 0%;"></div>
+        </div>
+        <div class="sub" style="margin-top:6px;">
+          EMA 9&gt;21 &amp; Preço: <strong id="sn-ema-ok">Não</strong> •
+          Eficiência: <strong id="sn-eff">—</strong> •
+          Impulso: <strong id="sn-slope">0.00%</strong>
+        </div>
+      </div>
+
       <div class="sniper-grid">
         <div class="sniper-stat">
           <div class="label">Posição / Alavancagem</div>
@@ -1479,10 +1575,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById('sn-res-info').textContent = Number(sn.budget_usd ?? 20).toFixed(2);
         document.getElementById('sn-max-lev').textContent = Number(sn.max_leverage ?? 5).toFixed(1);
         document.getElementById('sn-min-score').textContent = Number(sn.min_score ?? 90).toFixed(0);
+        document.getElementById('sn-meter-target').textContent = Number(sn.min_score ?? 90).toFixed(0);
         document.getElementById('sn-reason').textContent = sn.block_reason || (sn.status || 'Ativo');
         document.getElementById('sn-pos').textContent = `${Number(sn.open_slices_count ?? 0)} / ${Number(sn.max_open_slices ?? 1)} • $${Number(sn.open_notional_usd ?? 0).toFixed(2)}`;
         document.getElementById('sn-lev').textContent = `${Number(sn.chosen_leverage ?? 1).toFixed(2)}x`;
         document.getElementById('sn-cycles').textContent = `${Number(sn.buys ?? 0)}C / ${Number(sn.sells ?? 0)}V`;
+
+        const snMeter = Number(sn.trend_score ?? 0);
+        document.getElementById('sn-meter-val').textContent = `${snMeter.toFixed(1)} / 100`;
+        document.getElementById('sn-meter-bar').style.width = `${Math.max(0, Math.min(100, snMeter))}%`;
+        document.getElementById('sn-trend-label').textContent = sn.trend_label || 'NEUTRO';
+        document.getElementById('sn-ema-ok').textContent = sn.ema_aligned ? 'Sim' : 'Não';
+        document.getElementById('sn-eff').textContent = sn.trend_eff != null ? `${Number(sn.trend_eff).toFixed(1)}%` : '—';
+        document.getElementById('sn-slope').textContent = `${Number(sn.slope_pct ?? 0) >= 0 ? '+' : ''}${Number(sn.slope_pct ?? 0).toFixed(2)}%`;
 
         const snBadge = document.getElementById('sn-status-badge');
         const btnSnToggle = document.getElementById('btn-sn-toggle');
