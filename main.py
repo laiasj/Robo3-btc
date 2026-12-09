@@ -108,8 +108,8 @@ class BotConfig:
 
     # Travas de proteção
     cooldown_seconds: int = 30
-    max_cycle_drawdown_usd: float = 16.00
-    min_free_margin_usd: float = 100.00
+    max_cycle_drawdown_usd: float = 10.00
+    min_free_margin_usd: float = 35.00
     loop_sleep_seconds: int = 10
     max_history_items: int = 200
     max_price_history: int = 250
