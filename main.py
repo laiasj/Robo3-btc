@@ -191,7 +191,7 @@ class RoboSnipe:
         self._salvar_estado()
         print(
             f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) @ ${preco:.2f} | "
-            f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} \vert{} Stop: -${self.cfg.stop_usd:.2f}"
+            f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} | Stop: -${self.cfg.stop_usd:.2f}"
         )
 
     def gerenciar_posicao_aberta(self, preco_atual: float, agora: datetime):
