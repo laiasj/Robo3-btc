@@ -43,8 +43,8 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
                     candles_mapa[int(ts)] = {
                         "ts": int(ts),
                         "open": float(open_p),
-                        "high": float(high_p),
-                        "low": float(low_p),
+                        "high": float(high),
+                        "low": float(low),
                         "close": float(close_p),
                     }
         cursor = fim_bloco
