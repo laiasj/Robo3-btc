@@ -1,3 +1,4 @@
+import math
 import time
 from datetime import datetime, timezone
 from fastapi import FastAPI
@@ -5,9 +6,9 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Backtest")
+app = FastAPI(title="Robo3-btc Laboratorio 30d")
 
-CACHE_SEGUNDOS = 300
+CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
 
 
@@ -31,7 +32,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
         resp = requests.get(
             url,
             params=params,
-            headers={"User-Agent": "Robo3-btc-Backtest/1.0", "Accept": "application/json"},
+            headers={"User-Agent": "Robo3-btc-Lab/2.0", "Accept": "application/json"},
             timeout=10,
         )
         resp.raise_for_status()
@@ -54,12 +55,39 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
     return [candles_mapa[k] for k in sorted(candles_mapa.keys())]
 
 
-def simular_estrategia(
+def calcular_rsi(closes: list[float], periodo: int = 14) -> float:
+    if len(closes) < periodo + 1:
+        return 50.0
+    ganhos = 0.0
+    perdas = 0.0
+    for i in range(-periodo, 0):
+        diff = closes[i] - closes[i - 1]
+        if diff >= 0:
+            ganhos += diff
+        else:
+            perdas -= diff
+    if perdas == 0:
+        return 100.0
+    rs = (ganhos / periodo) / (perdas / periodo)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def calcular_ema(valores: list[float], periodo: int) -> float:
+    if not valores:
+        return 0.0
+    k = 2.0 / (periodo + 1)
+    ema = valores[0]
+    for v in valores[1:]:
+        ema = v * k + ema * (1.0 - k)
+    return ema
+
+
+def simular(
     candles: list[dict],
+    estrategia: str,
     banca_inicial: float = 50.00,
     lote_usd: float = 20.00,
-    alavancagem: float = 1.0,
-    janela_media: int = 20,
+    alavancagem: float = 3.0,
     alvo_pct: float = 1.20,
     stop_pct: float = 0.60,
     taxa_pct: float = 0.10,
@@ -72,11 +100,9 @@ def simular_estrategia(
     pico_banca = banca_inicial
     max_drawdown_usd = 0.0
 
-    for i in range(janela_media, len(candles)):
+    for i in range(55, len(candles)):
         c = candles[i]
-        janela = candles[i - janela_media : i]
-        media = sum(x["close"] for x in janela) / janela_media
-        max_recente = max(x["high"] for x in janela)
+        closes = [x["close"] for x in candles[: i + 1]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -120,20 +146,41 @@ def simular_estrategia(
                 max_drawdown_usd = dd
             continue
 
-        if c["close"] > media and c["close"] > max_recente:
+        entrar = False
+        if estrategia == "rsi_bollinger":
+            janela20 = closes[-20:]
+            media20 = sum(janela20) / 20.0
+            desvio = math.sqrt(sum((x - media20) ** 2 for x in janela20) / 20.0)
+            banda_inf = media20 - 2.0 * desvio
+            rsi = calcular_rsi(closes, 14)
+            if rsi < 32.0 and c["close"] <= banda_inf:
+                entrar = True
+
+        elif estrategia == "ema_cross":
+            ema9_atual = calcular_ema(closes[-30:], 9)
+            ema21_atual = calcular_ema(closes[-45:], 21)
+            ema9_ant = calcular_ema(closes[-31:-1], 9)
+            ema21_ant = calcular_ema(closes[-46:-1], 21)
+            if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
+                entrar = True
+
+        elif estrategia == "pullback_alta":
+            ema50 = calcular_ema(closes[-55:], 50)
+            rsi = calcular_rsi(closes, 14)
+            prev = candles[i - 1]
+            if c["close"] > ema50 and rsi < 45.0 and c["close"] > prev["close"]:
+                entrar = True
+
+        if entrar:
             lote_efetivo = min(lote_usd, max(0.0, banca))
             if lote_efetivo <= 1.0:
                 break
-            posicao = {
-                "entrada": c["close"],
-                "lote": lote_efetivo,
-            }
+            posicao = {"entrada": c["close"], "lote": lote_efetivo}
 
     total_trades = acertos + erros
     taxa_acerto = round((acertos / total_trades) * 100.0, 1) if total_trades > 0 else 0.0
 
     return {
-        "candles_analisados": len(candles),
         "total_trades": total_trades,
         "acertos": acertos,
         "erros": erros,
@@ -142,7 +189,7 @@ def simular_estrategia(
         "banca_final_usd": round(banca, 2),
         "lucro_liquido_usd": round(banca - banca_inicial, 2),
         "max_drawdown_usd": round(max_drawdown_usd, 2),
-        "ultimos_trades": trades[-10:],
+        "ultimos_trades": trades[-5:],
     }
 
 
@@ -153,34 +200,33 @@ def gerar_relatorio_texto() -> str:
 
     try:
         candles_1h = buscar_candles_30d(granularity=3600, dias=30)
-        if len(candles_1h) < 25:
-            return f"Poucos candles retornados pela Coinbase ({len(candles_1h)}). Tente atualizar em instantes."
+        if len(candles_1h) < 60:
+            return f"Poucos candles retornados ({len(candles_1h)}). Atualize em instantes."
 
-        cenarios = [
-            ("Cenario A - Spot ($20 lote, 1x, Alvo +1.20% / Stop -0.60%)", 20.00, 1.0, 1.20, 0.60),
-            ("Cenario B - Alavancado ($20 lote, 3x, Alvo +1.20% / Stop -0.60%)", 20.00, 3.0, 1.20, 0.60),
-            ("Cenario C - Alvo curto ($20 lote, 3x, Alvo +0.80% / Stop -0.50%)", 20.00, 3.0, 0.80, 0.50),
+        testes = [
+            ("1. REVERSAO DE EXAGERO (RSI < 32 + Banda Inferior) | Alvo +1.2% / Stop -0.6%", "rsi_bollinger", 1.20, 0.60),
+            ("2. CRUZAMENTO DE TENDENCIA (EMA 9 x EMA 21) | Alvo +1.5% / Stop -0.7%", "ema_cross", 1.50, 0.70),
+            ("3. RECUO NA ALTA (Pullback acima EMA 50) | Alvo +1.2% / Stop -0.6%", "pullback_alta", 1.20, 0.60),
         ]
-        linhas = [f"Backtest BTC-USD (Coinbase 1h) - {len(candles_1h)} candles\n"]
-        for titulo, lote, lev, alvo, stop in cenarios:
-            res = simular_estrategia(
+
+        linhas = [f"LABORATORIO 30 DIAS REAIS BTC-USD (1h) - Banca $50 | Lote $20 | 3x\n"]
+        for titulo, cod, alvo, stop in testes:
+            res = simular(
                 candles=candles_1h,
+                estrategia=cod,
                 banca_inicial=50.00,
-                lote_usd=lote,
-                alavancagem=lev,
-                janela_media=20,
+                lote_usd=20.00,
+                alavancagem=3.0,
                 alvo_pct=alvo,
                 stop_pct=stop,
                 taxa_pct=0.10,
             )
-            linhas.append("=" * 60)
+            linhas.append("=" * 68)
             linhas.append(titulo)
-            linhas.append("=" * 60)
-            linhas.append(f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP)")
-            linhas.append(f"Taxa de acerto: {res['taxa_acerto_pct']}%")
-            linhas.append(f"Banca inicial: ${res['banca_inicial_usd']:+.2f} -> Final: ${res['banca_final_usd']:+.2f}")
-            linhas.append(f"Lucro liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown max: -${res['max_drawdown_usd']:.2f}")
-            for t in res["ultimos_trades"][-5:]:
+            linhas.append("=" * 68)
+            linhas.append(f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP) | Acerto: {res['taxa_acerto_pct']}%")
+            linhas.append(f"Saldo: ${res['banca_inicial_usd']:.2f} -> ${res['banca_final_usd']:.2f} | Liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown: -${res['max_drawdown_usd']:.2f}")
+            for t in res["ultimos_trades"]:
                 linhas.append(
                     f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
                 )
@@ -191,7 +237,7 @@ def gerar_relatorio_texto() -> str:
         _cache_relatorio["expira_em"] = agora_ts + CACHE_SEGUNDOS
         return texto
     except Exception as exc:
-        return f"Erro ao buscar/simular dados da Coinbase: {type(exc).__name__}: {exc}"
+        return f"Erro: {type(exc).__name__}: {exc}"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -199,7 +245,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Backtest Robo3-btc</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio 30d BTC</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
