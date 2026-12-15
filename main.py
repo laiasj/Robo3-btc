@@ -7,21 +7,23 @@ from datetime import datetime, time
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
 
 
 ARQUIVO_PLACAR = "placar_diario.json"
-app = FastAPI(title="Robo Snipe")
+app = FastAPI(title="Robo3-btc")
 
 
 @dataclass
 class ConfigRobo:
-    modo: str = "SIMULACAO"
+    modo: str = "SIMULACAO"  # "SIMULACAO" ou "REAL"
     banca_inicial_usd: float = 50.00
     entrada_usd: float = 5.00
     alvo_usd: float = 2.00
     stop_usd: float = 1.00
     limite_perda_dia_usd: float = 4.00
     meta_lucro_dia_usd: float = 6.00
+
     janela_media: int = 20
     gatilho_queda_pct: float = 1.20
     gatilho_alta_pct: float = 1.20
@@ -50,6 +52,7 @@ class EstadoDiario:
     bloqueado_hoje: bool = False
     motivo_bloqueio: str = ""
     posicao: Optional[PosicaoAberta] = None
+    historico: list[dict] = field(default_factory=list)
 
     @property
     def saldo_dia_usd(self) -> float:
@@ -70,6 +73,8 @@ class RoboSnipe:
                     data = json.load(f)
                 pos_data = data.get("posicao")
                 posicao = PosicaoAberta(**pos_data) if pos_data else None
+                hist_raw = data.get("historico", [])
+                historico = hist_raw if isinstance(hist_raw, list) else []
                 estado = EstadoDiario(
                     data_ref=data.get("data_ref", hoje),
                     ganho_dia_usd=float(data.get("ganho_dia_usd", 0.0)),
@@ -79,6 +84,7 @@ class RoboSnipe:
                     bloqueado_hoje=bool(data.get("bloqueado_hoje", False)),
                     motivo_bloqueio=str(data.get("motivo_bloqueio", "")),
                     posicao=posicao,
+                    historico=historico,
                 )
                 self._verificar_novo_dia(estado, datetime.now())
                 return estado
@@ -201,12 +207,17 @@ class RoboSnipe:
         pnl_atual_usd = pos.tamanho_usd * variacao_pct
 
         if pnl_atual_usd >= pos.alvo_usd:
-            self._fechar_posicao(round(pos.alvo_usd, 2), preco_atual, agora, "ALVO")
+            self._fechar_posicao(round(pos.alvo_usd, 2), pos.preco_entrada, preco_atual, agora, "ALVO")
         elif pnl_atual_usd <= -pos.stop_usd:
-            self._fechar_posicao(round(-pos.stop_usd, 2), preco_atual, agora, "STOP")
+            self._fechar_posicao(round(-pos.stop_usd, 2), pos.preco_entrada, preco_atual, agora, "STOP")
 
     def _fechar_posicao(
-        self, pnl_realizado_usd: float, preco_saida: float, agora: datetime, motivo: str
+        self,
+        pnl_realizado_usd: float,
+        preco_entrada: float,
+        preco_saida: float,
+        agora: datetime,
+        motivo: str,
     ):
         self.estado.posicao = None
 
@@ -216,6 +227,16 @@ class RoboSnipe:
         else:
             self.estado.perda_dia_usd = round(self.estado.perda_dia_usd + abs(pnl_realizado_usd), 2)
             self.estado.erros_dia += 1
+
+        self.estado.historico.append(
+            {
+                "hora": agora.strftime("%H:%M:%S"),
+                "motivo": motivo,
+                "entrada": round(preco_entrada, 2),
+                "saida": round(preco_saida, 2),
+                "pnl": round(pnl_realizado_usd, 2),
+            }
+        )
 
         self._salvar_estado()
         print(
@@ -277,6 +298,159 @@ def ao_iniciar():
     t.start()
 
 
-@app.get("/")
-def raiz():
-    return {"status": "ok", "placar": robo.resumo_placar()}
+@app.get("/", response_class=HTMLResponse)
+def painel_robo():
+    pos = robo.estado.posicao
+    pos_html = (
+        f"<span style='color:#38bdf8;font-weight:700;'>{pos.lado}</span> @ ${pos.preco_entrada:.2f}"
+        if pos
+        else "<span style='color:#94a3b8;'>Livre</span>"
+    )
+
+    if robo.estado.bloqueado_hoje:
+        badge_bg = "rgba(239,68,68,0.16)"
+        badge_border = "#ef4444"
+        badge_color = "#fca5a5"
+        badge_texto = f"PAUSADO ({robo.estado.motivo_bloqueio or 'TRAVA'})"
+    else:
+        badge_bg = "rgba(34,197,94,0.16)"
+        badge_border = "#22c55e"
+        badge_color = "#86efac"
+        badge_texto = f"ATIVO ({robo.cfg.modo})"
+
+    saldo_cor = "#4ade80" if robo.estado.saldo_dia_usd >= 0 else "#f87171"
+
+    linhas_html = ""
+    for item in reversed(robo.estado.historico[-20:]):
+        pnl = float(item.get("pnl", 0.0))
+        cor_pnl = "#4ade80" if pnl >= 0 else "#f87171"
+        motivo = item.get("motivo", "FECHADO")
+        linhas_html += f"""
+        <tr>
+          <td>{item.get("hora", "--:--:--")}</td>
+          <td><span class="tag" style="color:{cor_pnl};border-color:{cor_pnl};">{motivo}</span></td>
+          <td>${float(item.get("entrada", 0.0)):.2f}</td>
+          <td>${float(item.get("saida", 0.0)):.2f}</td>
+          <td style="color:{cor_pnl};font-weight:700;">${pnl:+.2f}</td>
+        </tr>
+        """
+
+    if not linhas_html:
+        linhas_html = """
+        <tr>
+          <td colspan="5" style="text-align:center;color:#64748b;padding:20px;">
+            Nenhuma operação fechada ainda na janela 06:00–00:00.
+          </td>
+        </tr>
+        """
+
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="refresh" content="10" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Painel Robo3-btc</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: #0b1120;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 24px;
+    }}
+    .container {{ max-width: 980px; margin: 0 auto; }}
+    .topbar {{
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 14px; gap: 12px; flex-wrap: wrap;
+    }}
+    .title {{ font-size: 20px; font-weight: 700; color: #f8fafc; }}
+    .badge {{
+      background: {badge_bg}; border: 1px solid {badge_border}; color: {badge_color};
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
+    }}
+    .subbar {{
+      background: #111827; border: 1px solid #1e293b; border-radius: 10px;
+      padding: 12px 16px; margin-bottom: 16px; font-size: 13px; color: #94a3b8;
+      line-height: 1.5;
+    }}
+    .subbar strong {{ color: #e2e8f0; }}
+    .grid-4 {{
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }}
+    @media (max-width: 720px) {{ .grid-4 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+    .card {{
+      background: #111827; border: 1px solid #1e293b; border-radius: 10px; padding: 14px;
+    }}
+    .card-label {{ font-size: 12px; color: #94a3b8; margin-bottom: 6px; }}
+    .card-value {{ font-size: 20px; font-weight: 700; color: #f8fafc; }}
+    .table-wrap {{
+      background: #111827; border: 1px solid #1e293b; border-radius: 10px; overflow-x: auto;
+    }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    th {{
+      text-align: left; padding: 11px 14px; color: #94a3b8; font-weight: 600;
+      border-bottom: 1px solid #1e293b; background: #0f172a;
+    }}
+    td {{ padding: 11px 14px; border-bottom: 1px solid #1e293b; color: #cbd5e1; }}
+    tr:last-child td {{ border-bottom: none; }}
+    .tag {{
+      font-size: 11px; font-weight: 700; padding: 3px 8px;
+      border: 1px solid; border-radius: 6px;
+    }}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="topbar">
+      <div class="title">Robo3-btc — Snipe &amp; Placar Diário</div>
+      <div class="badge">{badge_texto}</div>
+    </div>
+
+    <div class="subbar">
+      <div><strong>ESTRATÉGIA MONITORADA</strong></div>
+      <div>Snipe 1 posição por vez | Janela: <strong>06:00–00:00</strong> | Alvo: <strong>+${robo.cfg.alvo_usd:.2f}</strong> | Stop: <strong>-${robo.cfg.stop_usd:.2f}</strong> | Trava Dia: <strong>-${robo.cfg.limite_perda_dia_usd:.2f}</strong> / Meta: <strong>+${robo.cfg.meta_lucro_dia_usd:.2f}</strong></div>
+    </div>
+
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-label">Saldo do Dia ($)</div>
+        <div class="card-value" style="color:{saldo_cor};">${robo.estado.saldo_dia_usd:+.2f}</div>
+      </div>
+      <div class="card">
+        <div class="card-label">Banca Atual / Acertos-Erros</div>
+        <div class="card-value">${robo.banca_atual():.2f} <span style="font-size:13px;color:#94a3b8;">({robo.estado.acertos_dia}A / {robo.estado.erros_dia}E)</span></div>
+      </div>
+      <div class="card">
+        <div class="card-label">Ganho / Perda Hoje</div>
+        <div class="card-value" style="font-size:16px;">
+          <span style="color:#4ade80;">+${robo.estado.ganho_dia_usd:.2f}</span> /
+          <span style="color:#f87171;">-${robo.estado.perda_dia_usd:.2f}</span>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-label">Posição Aberta</div>
+        <div class="card-value" style="font-size:16px;">{pos_html}</div>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Hora</th>
+            <th>Saída</th>
+            <th>Entrada</th>
+            <th>Saída ($)</th>
+            <th>Resultado</th>
+          </tr>
+        </thead>
+        <tbody>
+          {linhas_html}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>"""
