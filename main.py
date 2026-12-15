@@ -25,7 +25,7 @@ class ConfigRobo:
     alvo_usd: float = 2.00
     stop_usd: float = 1.00
     limite_perda_dia_usd: float = 4.00
-    meta_lucro_dia_usd: float = 6.00
+    meta_lucro_dia_usd: float = 12.00
 
     janela_media: int = 20
     gatilho_queda_pct: float = 1.20
