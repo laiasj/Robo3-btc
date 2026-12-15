@@ -5,12 +5,14 @@ import time as time_mod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 
 ARQUIVO_PLACAR = "placar_diario.json"
+TZ_BR = ZoneInfo("America/Sao_Paulo")
 app = FastAPI(title="Robo3-btc")
 
 
@@ -45,7 +47,7 @@ class PosicaoAberta:
 
 @dataclass
 class EstadoDiario:
-    data_ref: str = field(default_factory=lambda: datetime.now().strftime("%Y-%m-%d"))
+    data_ref: str = field(default_factory=lambda: datetime.now(TZ_BR).strftime("%Y-%m-%d"))
     ganho_dia_usd: float = 0.0
     perda_dia_usd: float = 0.0
     acertos_dia: int = 0
@@ -77,7 +79,8 @@ class RoboSnipe:
         self.estado = self._carregar_estado()
 
     def _carregar_estado(self) -> EstadoDiario:
-        hoje = datetime.now().strftime("%Y-%m-%d")
+        agora = datetime.now(TZ_BR)
+        hoje = agora.strftime("%Y-%m-%d")
         if os.path.exists(ARQUIVO_PLACAR):
             try:
                 with open(ARQUIVO_PLACAR, "r", encoding="utf-8") as f:
@@ -97,7 +100,7 @@ class RoboSnipe:
                     posicao=posicao,
                     historico=historico,
                 )
-                self._verificar_novo_dia(estado, datetime.now())
+                self._verificar_novo_dia(estado, agora)
                 return estado
             except Exception:
                 pass
@@ -155,7 +158,6 @@ class RoboSnipe:
         if self.cfg.modo == "REAL":
             raise NotImplementedError("Configure a leitura de preço real do BTC para modo='REAL'")
 
-        # Simulação centrada na região atual do BTC (~$45.800) com ondas e esticamentos
         base = 45800.0
         oscilacao = ((tick_simulado % 17) - 8) * 120.0
         pico_snipe = (
@@ -321,7 +323,7 @@ class RoboSnipe:
         )
 
     def passo(self, tick_simulado: int = 0, agora_override: Optional[datetime] = None):
-        agora = agora_override or datetime.now()
+        agora = agora_override or datetime.now(TZ_BR)
         self._verificar_novo_dia(self.estado, agora)
         self.estado.ultima_atualizacao = agora.strftime("%H:%M:%S")
 
@@ -500,7 +502,7 @@ def painel_robo():
     </div>
 
     <div class="subbar">
-      <div><strong>LEITURA ATUAL DO MERCADO ({robo.cfg.ativo})</strong> — Atualizado às <strong>{robo.estado.ultima_atualizacao}</strong></div>
+      <div><strong>LEITURA ATUAL DO MERCADO ({robo.cfg.ativo})</strong> — Atualizado às <strong>{robo.estado.ultima_atualizacao}</strong> (BR)</div>
       <div>Clima: <strong style="color:{clima_cor};">{clima}</strong> | Média ({robo.cfg.janela_media}): <strong>${robo.estado.media_btc:.2f}</strong> | Desvio: <strong>{robo.estado.desvio_pct:+.2f}%</strong></div>
       <div><strong>Perspectiva de Entrada (Snipe):</strong> {robo.estado.perspectiva_snipe}</div>
       <div><strong>Decisão do Robô ({robo.estado.status_decisao}):</strong> {robo.estado.motivo_decisao}</div>
