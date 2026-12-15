@@ -7,11 +7,13 @@ from datetime import datetime, time
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+import requests
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 
 
 ARQUIVO_PLACAR = "placar_diario.json"
+COINBASE_SPOT_URL = "https://api.coinbase.com/v2/prices/BTC-USD/spot"
 TZ_BR = ZoneInfo("America/Sao_Paulo")
 app = FastAPI(title="Robo3-btc")
 
@@ -19,6 +21,7 @@ app = FastAPI(title="Robo3-btc")
 @dataclass
 class ConfigRobo:
     ativo: str = "BTC"
+    fonte_preco: str = "COINBASE"
     modo: str = "SIMULACAO"  # "SIMULACAO" ou "REAL"
     banca_inicial_usd: float = 50.00
     entrada_usd: float = 5.00
@@ -64,7 +67,7 @@ class EstadoDiario:
     clima_mercado: str = "AGUARDANDO DADOS"
     perspectiva_snipe: str = "Coletando histórico para calcular média..."
     status_decisao: str = "AGUARDANDO"
-    motivo_decisao: str = "Iniciando leitura do mercado."
+    motivo_decisao: str = "Iniciando leitura da Coinbase."
     ultima_atualizacao: str = "--:--:--"
 
     @property
@@ -76,6 +79,7 @@ class RoboSnipe:
     def __init__(self, cfg: ConfigRobo):
         self.cfg = cfg
         self.precos_historico: list[float] = []
+        self.ultimo_preco_valido: Optional[float] = None
         self.estado = self._carregar_estado()
 
     def _carregar_estado(self) -> EstadoDiario:
@@ -154,18 +158,23 @@ class RoboSnipe:
 
         return True, "OK"
 
-    def obter_preco_mercado(self, tick_simulado: int) -> float:
-        if self.cfg.modo == "REAL":
-            raise NotImplementedError("Configure a leitura de preço real do BTC para modo='REAL'")
+    def obter_preco_coinbase(self) -> float:
+        headers = {"CB-VERSION": "2015-04-08", "User-Agent": "Robo3-btc/1.0"}
+        resp = requests.get(COINBASE_SPOT_URL, headers=headers, timeout=8)
+        resp.raise_for_status()
+        payload = resp.json()
+        preco = float(payload["data"]["amount"])
+        if preco <= 0:
+            raise ValueError("Preço inválido retornado pela Coinbase")
+        self.ultimo_preco_valido = round(preco, 2)
+        return self.ultimo_preco_valido
 
-        base = 45800.0
-        oscilacao = ((tick_simulado % 17) - 8) * 120.0
-        pico_snipe = (
-            -780.0
-            if (tick_simulado % 29 == 0)
-            else (780.0 if (tick_simulado % 41 == 0) else 0.0)
-        )
-        return round(base + oscilacao + pico_snipe, 2)
+    def obter_preco_mercado(self) -> Optional[float]:
+        try:
+            return self.obter_preco_coinbase()
+        except Exception as exc:
+            print(f"[AVISO COINBASE] {exc}", flush=True)
+            return self.ultimo_preco_valido
 
     def _atualizar_leitura_mercado(self, preco_atual: float):
         self.precos_historico.append(preco_atual)
@@ -178,9 +187,9 @@ class RoboSnipe:
             media_parcial = sum(self.precos_historico) / len(self.precos_historico)
             self.estado.media_btc = round(media_parcial, 2)
             self.estado.desvio_pct = 0.0
-            self.estado.clima_mercado = "AQUECENDO LEITURA"
+            self.estado.clima_mercado = "AQUECENDO LEITURA (COINBASE)"
             self.estado.perspectiva_snipe = (
-                f"Amostra {len(self.precos_historico)}/{self.cfg.janela_media} candles/ticks"
+                f"Amostra {len(self.precos_historico)}/{self.cfg.janela_media} leituras reais da Coinbase"
             )
             return
 
@@ -243,11 +252,11 @@ class RoboSnipe:
         )
         self.estado.status_decisao = f"SNIPE {lado}"
         self.estado.motivo_decisao = (
-            f"Desvio de {self.estado.desvio_pct:+.2f}% disparou entrada única de ${tamanho:.2f}."
+            f"Desvio de {self.estado.desvio_pct:+.2f}% na Coinbase disparou entrada única de ${tamanho:.2f}."
         )
         self._salvar_estado()
         print(
-            f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) BTC @ ${preco:.2f} | "
+            f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) BTC/USD (Coinbase) @ ${preco:.2f} | "
             f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} | Stop: -${self.cfg.stop_usd:.2f}",
             flush=True,
         )
@@ -315,19 +324,25 @@ class RoboSnipe:
 
     def resumo_placar(self) -> str:
         return (
-            f"BTC: ${self.estado.preco_btc:.2f} | "
+            f"BTC (Coinbase): ${self.estado.preco_btc:.2f} | "
             f"Banca: ${self.banca_atual():.2f} | "
             f"Saldo Dia: ${self.estado.saldo_dia_usd:+.2f} | "
             f"A/E: {self.estado.acertos_dia}/{self.estado.erros_dia} | "
             f"Status: {'TRAVADO (' + self.estado.motivo_bloqueio + ')' if self.estado.bloqueado_hoje else 'ATIVO'}"
         )
 
-    def passo(self, tick_simulado: int = 0, agora_override: Optional[datetime] = None):
+    def passo(self, agora_override: Optional[datetime] = None):
         agora = agora_override or datetime.now(TZ_BR)
         self._verificar_novo_dia(self.estado, agora)
         self.estado.ultima_atualizacao = agora.strftime("%H:%M:%S")
 
-        preco = self.obter_preco_mercado(tick_simulado)
+        preco = self.obter_preco_mercado()
+        if preco is None:
+            self.estado.status_decisao = "SEM PREÇO"
+            self.estado.motivo_decisao = "Falha ao consultar a Coinbase e sem cotação anterior salva."
+            self._salvar_estado()
+            return
+
         self._atualizar_leitura_mercado(preco)
 
         if self.estado.posicao is not None:
@@ -356,7 +371,7 @@ class RoboSnipe:
         else:
             self.estado.status_decisao = "ESPERANDO SNIPE"
             self.estado.motivo_decisao = (
-                f"Não entrou: BTC em ${preco:.2f} vs média ${self.estado.media_btc:.2f} "
+                f"Não entrou: BTC em ${preco:.2f} (Coinbase) vs média ${self.estado.media_btc:.2f} "
                 f"({self.estado.desvio_pct:+.2f}%). {self.estado.perspectiva_snipe}."
             )
             self._salvar_estado()
@@ -366,11 +381,9 @@ robo = RoboSnipe(ConfigRobo())
 
 
 def _loop_robo():
-    tick = 0
     while True:
         try:
-            robo.passo(tick_simulado=tick)
-            tick += 1
+            robo.passo()
         except Exception as exc:
             print(f"[ERRO LOOP] {exc}", flush=True)
         time_mod.sleep(robo.cfg.intervalo_loop_seg)
@@ -400,7 +413,7 @@ def painel_robo():
         badge_bg = "rgba(34,197,94,0.16)"
         badge_border = "#22c55e"
         badge_color = "#86efac"
-        badge_texto = f"ATIVO ({robo.cfg.modo})"
+        badge_texto = f"ATIVO ({robo.cfg.modo} • COINBASE)"
 
     saldo_cor = "#4ade80" if robo.estado.saldo_dia_usd >= 0 else "#f87171"
 
@@ -502,7 +515,7 @@ def painel_robo():
     </div>
 
     <div class="subbar">
-      <div><strong>LEITURA ATUAL DO MERCADO ({robo.cfg.ativo})</strong> — Atualizado às <strong>{robo.estado.ultima_atualizacao}</strong> (BR)</div>
+      <div><strong>LEITURA ATUAL DO MERCADO ({robo.cfg.ativo} • COINBASE)</strong> — Atualizado às <strong>{robo.estado.ultima_atualizacao}</strong> (BR)</div>
       <div>Clima: <strong style="color:{clima_cor};">{clima}</strong> | Média ({robo.cfg.janela_media}): <strong>${robo.estado.media_btc:.2f}</strong> | Desvio: <strong>{robo.estado.desvio_pct:+.2f}%</strong></div>
       <div><strong>Perspectiva de Entrada (Snipe):</strong> {robo.estado.perspectiva_snipe}</div>
       <div><strong>Decisão do Robô ({robo.estado.status_decisao}):</strong> {robo.estado.motivo_decisao}</div>
@@ -511,7 +524,7 @@ def painel_robo():
 
     <div class="grid-4">
       <div class="card">
-        <div class="card-label">Preço Bitcoin ({robo.cfg.ativo})</div>
+        <div class="card-label">Preço Bitcoin (Coinbase)</div>
         <div class="card-value">${robo.estado.preco_btc:.2f}</div>
         <div class="card-sub">Desvio: {robo.estado.desvio_pct:+.2f}% vs média</div>
       </div>
