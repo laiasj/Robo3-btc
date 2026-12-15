@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Laboratorio Calibracao 5x13")
+app = FastAPI(title="Robo3-btc Laboratorio M e F")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -31,22 +31,21 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
         resp = requests.get(
             url,
             params=params,
-            headers={"User-Agent": "Robo3-btc-Lab513/1.0", "Accept": "application/json"},
+            headers={"User-Agent": "Robo3-btc-LabMF/1.0", "Accept": "application/json"},
             timeout=10,
         )
         resp.raise_for_status()
         dados = resp.json()
         if isinstance(dados, list):
             for row in dados:
-                if isinstance(row, list) and len(row) >= 6:
-                    ts, low, high, open_p, close_p, vol = row[:6]
+                if isinstance(row, list) and len(row) >= 5:
+                    ts, low, high, open_p, close_p = row[:5]
                     candles_mapa[int(ts)] = {
                         "ts": int(ts),
                         "open": float(open_p),
                         "high": float(high),
                         "low": float(low),
                         "close": float(close_p),
-                        "volume": float(vol),
                     }
         cursor = fim_bloco
         requisicoes += 1
@@ -86,8 +85,7 @@ def simular(
     for i in range(55, len(candles)):
         c = candles[i]
         closes = [x["close"] for x in candles[: i + 1]]
-        vols_10 = [x["volume"] for x in candles[i - 10 : i]]
-        highs_8 = [x["high"] for x in candles[i - 8 : i]]
+        highs_4 = [x["high"] for x in candles[i - 4 : i]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -132,6 +130,9 @@ def simular(
             continue
 
         entrar = False
+        amplitude = max(c["high"] - c["low"], 1e-9)
+        forca_fechamento = (c["close"] - c["low"]) / amplitude
+
         if estrategia == "ema_9_21":
             ema9_atual = calcular_ema(closes[-30:], 9)
             ema21_atual = calcular_ema(closes[-45:], 21)
@@ -140,43 +141,38 @@ def simular(
             if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
                 entrar = True
 
-        elif estrategia == "ema_5_13_vol":
-            ema5_atual = calcular_ema(closes[-20:], 5)
-            ema13_atual = calcular_ema(closes[-30:], 13)
-            ema5_ant = calcular_ema(closes[-21:-1], 5)
-            ema13_ant = calcular_ema(closes[-31:-1], 13)
-            media_vol = sum(vols_10) / len(vols_10)
-            if (
-                ema5_ant <= ema13_ant
-                and ema5_atual > ema13_atual
-                and c["close"] > c["open"]
-                and c["volume"] >= media_vol
-            ):
-                entrar = True
-
-        elif estrategia == "ema_5_13_alvo13":
-            ema5_atual = calcular_ema(closes[-20:], 5)
-            ema13_atual = calcular_ema(closes[-30:], 13)
-            ema5_ant = calcular_ema(closes[-21:-1], 5)
-            ema13_ant = calcular_ema(closes[-31:-1], 13)
-            if ema5_ant <= ema13_ant and ema5_atual > ema13_atual:
-                entrar = True
-
         elif estrategia == "ema_8_21_forca":
             ema8_atual = calcular_ema(closes[-28:], 8)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema8_ant = calcular_ema(closes[-29:-1], 8)
             ema21_ant = calcular_ema(closes[-46:-1], 21)
-            amplitude = max(c["high"] - c["low"], 1e-9)
-            forca_fechamento = (c["close"] - c["low"]) / amplitude
             if ema8_ant <= ema21_ant and ema8_atual > ema21_atual and forca_fechamento >= 0.55:
                 entrar = True
 
-        elif estrategia == "rompimento_8h_ema21":
+        elif estrategia == "ema_8_21_forca_verde":
+            ema8_atual = calcular_ema(closes[-28:], 8)
             ema21_atual = calcular_ema(closes[-45:], 21)
+            ema8_ant = calcular_ema(closes[-29:-1], 8)
             ema21_ant = calcular_ema(closes[-46:-1], 21)
-            max8 = max(highs_8)
-            if c["close"] > max8 and c["close"] > ema21_atual and ema21_atual > ema21_ant:
+            if (
+                ema8_ant <= ema21_ant
+                and ema8_atual > ema21_atual
+                and forca_fechamento >= 0.55
+                and c["close"] > c["open"]
+            ):
+                entrar = True
+
+        elif estrategia == "ema_7_14_forca":
+            ema7_atual = calcular_ema(closes[-25:], 7)
+            ema14_atual = calcular_ema(closes[-35:], 14)
+            ema7_ant = calcular_ema(closes[-26:-1], 7)
+            ema14_ant = calcular_ema(closes[-36:-1], 14)
+            if ema7_ant <= ema14_ant and ema7_atual > ema14_atual and forca_fechamento >= 0.55:
+                entrar = True
+
+        elif estrategia == "rompimento_4h_forca":
+            max4 = max(highs_4)
+            if c["close"] > max4 and forca_fechamento >= 0.60:
                 entrar = True
 
         if entrar:
@@ -215,18 +211,18 @@ def gerar_relatorio_texto() -> str:
             return f"Poucos candles retornados ({len(candles_1h)}). Atualize em instantes."
 
         testes = [
-            ("APROVADO [M] - Cruzamento EMA 9 x 21 | Alvo +1.5% / Stop -0.7%", "ema_9_21", 1.50, 0.70, True),
-            ("CALIB 1 - EMA 5 x 13 + Candle Verde + Volume | Alvo +1.5% / Stop -0.7%", "ema_5_13_vol", 1.50, 0.70, False),
-            ("CALIB 2 - EMA 5 x 13 | Alvo +1.3% / Stop -0.7%", "ema_5_13_alvo13", 1.30, 0.70, False),
-            ("NOVO 3 - Cruzamento EMA 8 x 21 + Forca | Alvo +1.5% / Stop -0.7%", "ema_8_21_forca", 1.50, 0.70, False),
-            ("NOVO 4 - Rompimento 8h + EMA 21 Subindo | Alvo +1.5% / Stop -0.7%", "rompimento_8h_ema21", 1.50, 0.70, False),
+            ("APROVADO [M] - Cruzamento EMA 9 x 21 | Alvo +1.5% / Stop -0.7%", "ema_9_21", 1.50, 0.70, "APROVADO [M]"),
+            ("APROVADO [F] - Cruzamento EMA 8 x 21 + Forca | Alvo +1.5% / Stop -0.7%", "ema_8_21_forca", 1.50, 0.70, "APROVADO [F]"),
+            ("TESTE 1 - EMA 8 x 21 + Forca + Candle Verde | Alvo +1.5% / Stop -0.7%", "ema_8_21_forca_verde", 1.50, 0.70, None),
+            ("TESTE 2 - EMA 7 x 14 + Forca | Alvo +1.5% / Stop -0.7%", "ema_7_14_forca", 1.50, 0.70, None),
+            ("TESTE 3 - Rompimento 4h + Forca | Alvo +1.5% / Stop -0.7%", "rompimento_4h_forca", 1.50, 0.70, None),
         ]
 
         linhas = [
-            "APROVADOS: [M] Cruzamento EMA 9 x 21",
+            "APROVADOS: [M] EMA 9x21 | [F] EMA 8x21 + Forca",
             "LABORATORIO 30 DIAS BTC-USD (1h) - Meta: Acerto > 50% e Lucro > $0\n",
         ]
-        for titulo, cod, alvo, stop, fixo_aprovado in testes:
+        for titulo, cod, alvo, stop, rotulo_fixo in testes:
             res = simular(
                 candles=candles_1h,
                 estrategia=cod,
@@ -237,7 +233,7 @@ def gerar_relatorio_texto() -> str:
                 stop_pct=stop,
                 taxa_pct=0.10,
             )
-            status = "APROVADO [M]" if fixo_aprovado else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
+            status = rotulo_fixo if rotulo_fixo else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
             linhas.append("=" * 74)
             linhas.append(f"{titulo} -> [{status}]")
             linhas.append("=" * 74)
@@ -266,7 +262,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Laboratorio Calibracao 5x13 - Robo3-btc</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio M e F - Robo3-btc</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
