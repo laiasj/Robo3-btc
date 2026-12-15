@@ -1,6 +1,5 @@
 import json
 import os
-import time as time_mod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from typing import Optional
@@ -11,7 +10,7 @@ ARQUIVO_PLACAR = "placar_diario.json"
 
 @dataclass
 class ConfigRobo:
-    modo: str = "SIMULACAO"  # "SIMULACAO" ou "REAL"
+    modo: str = "SIMULACAO"
     banca_inicial_usd: float = 50.00
     entrada_usd: float = 5.00
     alvo_usd: float = 2.00
@@ -19,19 +18,16 @@ class ConfigRobo:
     limite_perda_dia_usd: float = 4.00
     meta_lucro_dia_usd: float = 6.00
 
-    # Parâmetros do gatilho de snipe (esticamento em relação à média)
     janela_media: int = 20
-    gatilho_queda_pct: float = 1.20   # ex.: caiu 1.20% abaixo da média -> snipe COMPRA (repique)
-    gatilho_alta_pct: float = 1.20    # ex.: subiu 1.20% acima da média -> snipe VENDA (correção)
+    gatilho_queda_pct: float = 1.20
+    gatilho_alta_pct: float = 1.20
     permitir_compra: bool = True
-    permitir_venda: bool = False      # Começa só na compra/repique para manter simples; mude para True se quiser
-
-    intervalo_loop_seg: int = 5
+    permitir_venda: bool = False
 
 
 @dataclass
 class PosicaoAberta:
-    lado: str               # "BUY" ou "SELL"
+    lado: str
     preco_entrada: float
     tamanho_usd: float
     alvo_usd: float
@@ -93,13 +89,11 @@ class RoboSnipe:
     def _verificar_novo_dia(self, estado: EstadoDiario, agora: datetime):
         hoje = agora.strftime("%Y-%m-%d")
         if estado.data_ref != hoje:
-            # Preserva posição aberta se houver, mas zera o placar diário do novo dia
             pos_atual = estado.posicao
             self.estado = EstadoDiario(data_ref=hoje, posicao=pos_atual)
             self._salvar_estado()
 
     def dentro_da_janela_ativa(self, agora: datetime) -> bool:
-        # Janela das 06:00 até antes de 00:00 (23:59:59)
         h = agora.time()
         return time(6, 0) <= h <= time(23, 59, 59)
 
@@ -129,18 +123,16 @@ class RoboSnipe:
         return True, "OK"
 
     def obter_preco_mercado(self, tick_simulado: int) -> float:
-        """
-        Substitua este método no modo REAL pela leitura do preço da corretora escolhida.
-        No modo SIMULACAO, gera uma onda com esticamentos para testar o snipe.
-        """
         if self.cfg.modo == "REAL":
-            # TODO: conectar leitura de preço real (ex.: Hyperliquid / Binance)
             raise NotImplementedError("Configure a leitura de preço real para modo='REAL'")
 
-        # Curva simulada com oscilações e picos/vales periódicos
         base = 95000.0
         oscilacao = ((tick_simulado % 17) - 8) * 140.0
-        pico_snipe = -1350.0 if (tick_simulado % 29 == 0) else (1350.0 if (tick_simulado % 41 == 0) else 0.0)
+        pico_snipe = (
+            -1350.0
+            if (tick_simulado % 29 == 0)
+            else (1350.0 if (tick_simulado % 41 == 0) else 0.0)
+        )
         return round(base + oscilacao + pico_snipe, 2)
 
     def avaliar_sinal_snipe(self, preco_atual: float) -> Optional[str]:
@@ -155,14 +147,11 @@ class RoboSnipe:
         if media <= 0:
             return None
 
-        # Distância percentual em relação à média
         desvio_pct = ((preco_atual - media) / media) * 100.0
 
-        # Snipe de compra: preço esticou para baixo além do gatilho
         if self.cfg.permitir_compra and desvio_pct <= -abs(self.cfg.gatilho_queda_pct):
             return "BUY"
 
-        # Snipe de venda: preço esticou para cima além do gatilho
         if self.cfg.permitir_venda and desvio_pct >= abs(self.cfg.gatilho_alta_pct):
             return "SELL"
 
@@ -172,7 +161,6 @@ class RoboSnipe:
         if self.estado.posicao is not None:
             return
 
-        # Garante que o tamanho da entrada não passe da banca disponível
         tamanho = min(self.cfg.entrada_usd, max(0.0, self.banca_atual()))
         if tamanho <= 0:
             self.estado.bloqueado_hoje = True
@@ -199,7 +187,6 @@ class RoboSnipe:
         if pos is None or pos.preco_entrada <= 0 or pos.tamanho_usd <= 0:
             return
 
-        # Cálculo do PnL em dólares na posição
         if pos.lado == "BUY":
             variacao_pct = (preco_atual - pos.preco_entrada) / pos.preco_entrada
         else:
@@ -212,7 +199,9 @@ class RoboSnipe:
         elif pnl_atual_usd <= -pos.stop_usd:
             self._fechar_posicao(round(-pos.stop_usd, 2), preco_atual, agora, "STOP")
 
-    def _fechar_posicao(self, pnl_realizado_usd: float, preco_saida: float, agora: datetime, motivo: str):
+    def _fechar_posicao(
+        self, pnl_realizado_usd: float, preco_saida: float, agora: datetime, motivo: str
+    ):
         self.estado.posicao = None
 
         if pnl_realizado_usd >= 0:
@@ -232,4 +221,56 @@ class RoboSnipe:
     def resumo_placar(self) -> str:
         return (
             f"Banca: ${self.banca_atual():.2f} | "
-            f"Ganho: +${self.estado
+            f"Ganho: +${self.estado.ganho_dia_usd:.2f} | "
+            f"Perda: -${self.estado.perda_dia_usd:.2f} | "
+            f"Saldo Dia: ${self.estado.saldo_dia_usd:+.2f} | "
+            f"A/E: {self.estado.acertos_dia}/{self.estado.erros_dia} | "
+            f"Status: {'TRAVADO (' + self.estado.motivo_bloqueio + ')' if self.estado.bloqueado_hoje else 'ATIVO'}"
+        )
+
+    def passo(self, tick_simulado: int = 0, agora_override: Optional[datetime] = None):
+        agora = agora_override or datetime.now()
+        self._verificar_novo_dia(self.estado, agora)
+
+        preco = self.obter_preco_mercado(tick_simulado)
+
+        if self.estado.posicao is not None:
+            self.gerenciar_posicao_aberta(preco, agora)
+            return
+
+        if not self.dentro_da_janela_ativa(agora):
+            return
+
+        liberado, _ = self.checar_travas_diarias()
+        if not liberado:
+            return
+
+        sinal = self.avaliar_sinal_snipe(preco)
+        if sinal:
+            self.abrir_posicao(sinal, preco, agora)
+
+
+def rodar_teste_rapido(robo: RoboSnipe, ciclos: int = 120):
+    print("=== INICIANDO TESTE DO ROBÔ SNIPE ($50 | 06:00-00:00 | 1 POSIÇÃO) ===")
+    for i in range(ciclos):
+        hora_simulada = datetime.now().replace(hour=10, minute=0, second=0)
+        robo.passo(tick_simulado=i, agora_override=hora_simulada)
+        if robo.estado.bloqueado_hoje:
+            print("Robô travou automaticamente pela regra do dia.")
+            break
+    print("=== FIM DO TESTE ===")
+    print(robo.resumo_placar())
+
+
+if __name__ == "__main__":
+    config = ConfigRobo(
+        modo="SIMULACAO",
+        banca_inicial_usd=50.00,
+        entrada_usd=5.00,
+        alvo_usd=2.00,
+        stop_usd=1.00,
+        limite_perda_dia_usd=4.00,
+        meta_lucro_dia_usd=6.00,
+    )
+    robo = RoboSnipe(config)
+    rodar_teste_rapido(robo, ciclos=120)
