@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Filtro Rigido >=70%")
+app = FastAPI(title="Robo3-btc Zona Critica >=70%")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -32,7 +32,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
             url,
             params=params,
             headers={
-                "User-Agent": "Robo3-btc-Lab70/1.0",
+                "User-Agent": "Robo3-btc-Lab70B/1.0",
                 "Accept": "application/json",
             },
             timeout=10,
@@ -90,7 +90,6 @@ def simular(
         prev = candles[i - 1]
         closes = [x["close"] for x in candles[: i + 1]]
         highs_10 = [x["high"] for x in candles[i - 10 : i]]
-        amps_8 = [max(x["high"] - x["low"], 1e-9) for x in candles[i - 9 : i - 1]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -169,27 +168,43 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia == "quebra_max_10h":
+        elif estrategia == "quebra_10h_forca_verde":
             max10 = max(highs_10)
-            if c["close"] > max10:
+            if (
+                c["close"] > max10
+                and c["close"] > c["open"]
+                and forca_fechamento >= 0.60
+            ):
                 entrar = True
 
-        elif estrategia == "compressao_expansao":
-            amp_prev = max(prev["high"] - prev["low"], 1e-9)
-            media_amp_8 = sum(amps_8) / len(amps_8)
-            if amp_prev <= media_amp_8 * 0.65 and c["close"] > prev["high"]:
-                entrar = True
-
-        elif estrategia == "reversao_3_velas":
+        elif estrategia == "rev_3_velas_ema21":
             c1 = candles[i - 3]
             c2 = candles[i - 2]
             c3 = candles[i - 1]
+            ema21 = calcular_ema(closes[-45:], 21)
             tres_vermelhas = (
                 c1["close"] < c1["open"]
                 and c2["close"] < c2["open"]
                 and c3["close"] < c3["open"]
             )
-            if tres_vermelhas and c["close"] > c["open"] and c["close"] > c3["high"]:
+            if (
+                tres_vermelhas
+                and c["close"] > c["open"]
+                and c["close"] > c3["high"]
+                and c["close"] > ema21
+            ):
+                entrar = True
+
+        elif estrategia == "pullback_ema21_50":
+            ema21 = calcular_ema(closes[-45:], 21)
+            ema50 = calcular_ema(closes[-55:], 50)
+            tocou_ema21 = c["low"] <= ema21 * 1.002 and c["close"] >= ema21
+            if (
+                ema21 > ema50
+                and tocou_ema21
+                and c["close"] > c["open"]
+                and forca_fechamento >= 0.55
+            ):
                 entrar = True
 
         if entrar:
@@ -243,22 +258,22 @@ def gerar_relatorio_texto() -> str:
                 "APROVADO [VAV11_16]",
             ),
             (
-                "NOVO 1 - Quebra Maxima 10h | Alvo +1.5% / Stop -0.7%",
-                "quebra_max_10h",
+                "TESTE 1 - Quebra 10h + Verde + Forca >=0.60 | Alvo +1.5% / Stop -0.7%",
+                "quebra_10h_forca_verde",
                 1.50,
                 0.70,
                 None,
             ),
             (
-                "NOVO 2 - Compressao + Expansao | Alvo +1.5% / Stop -0.7%",
-                "compressao_expansao",
+                "TESTE 2 - 3 Velas Vermelhas + Acima EMA 21 | Alvo +1.5% / Stop -0.7%",
+                "rev_3_velas_ema21",
                 1.50,
                 0.70,
                 None,
             ),
             (
-                "NOVO 3 - Reversao 3 Velas Vermelhas | Alvo +1.5% / Stop -0.7%",
-                "reversao_3_velas",
+                "TESTE 3 - Pullback EMA 21 (EMA21>EMA50) + Verde | Alvo +1.5% / Stop -0.7%",
+                "pullback_ema21_50",
                 1.50,
                 0.70,
                 None,
@@ -313,7 +328,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Laboratorio Rigido >=70% BTC</title></head>
+<head><meta charset="UTF-8"><title>Zona Critica >=70% BTC</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
