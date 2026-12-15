@@ -16,6 +16,7 @@ app = FastAPI(title="Robo3-btc")
 
 @dataclass
 class ConfigRobo:
+    ativo: str = "BTC"
     modo: str = "SIMULACAO"  # "SIMULACAO" ou "REAL"
     banca_inicial_usd: float = 50.00
     entrada_usd: float = 5.00
@@ -53,6 +54,16 @@ class EstadoDiario:
     motivo_bloqueio: str = ""
     posicao: Optional[PosicaoAberta] = None
     historico: list[dict] = field(default_factory=list)
+
+    # Telemetria ao vivo para o painel
+    preco_btc: float = 0.0
+    media_btc: float = 0.0
+    desvio_pct: float = 0.0
+    clima_mercado: str = "AGUARDANDO DADOS"
+    perspectiva_snipe: str = "Coletando histórico para calcular média..."
+    status_decisao: str = "AGUARDANDO"
+    motivo_decisao: str = "Iniciando leitura do mercado."
+    ultima_atualizacao: str = "--:--:--"
 
     @property
     def saldo_dia_usd(self) -> float:
@@ -101,11 +112,18 @@ class RoboSnipe:
         hoje = agora.strftime("%Y-%m-%d")
         if estado.data_ref != hoje:
             pos_atual = estado.posicao
-            self.estado = EstadoDiario(data_ref=hoje, posicao=pos_atual)
+            self.estado = EstadoDiario(
+                data_ref=hoje,
+                posicao=pos_atual,
+                historico=list(estado.historico),
+            )
             self._salvar_estado()
 
     def dentro_da_janela_ativa(self, agora: datetime) -> bool:
         h = agora.time()
+        # Aberto das 06:00 às 23:59:59; fechado da 00:00 às 05:59:59
+        if time(0, 0) <= h < time(6, 0):
+            return False
         return time(6, 0) <= h <= time(23, 59, 59)
 
     def banca_atual(self) -> float:
@@ -135,37 +153,71 @@ class RoboSnipe:
 
     def obter_preco_mercado(self, tick_simulado: int) -> float:
         if self.cfg.modo == "REAL":
-            raise NotImplementedError("Configure a leitura de preço real para modo='REAL'")
+            raise NotImplementedError("Configure a leitura de preço real do BTC para modo='REAL'")
 
-        base = 95000.0
-        oscilacao = ((tick_simulado % 17) - 8) * 140.0
+        # Simulação centrada na região atual do BTC (~$45.800) com ondas e esticamentos
+        base = 45800.0
+        oscilacao = ((tick_simulado % 17) - 8) * 120.0
         pico_snipe = (
-            -1350.0
+            -780.0
             if (tick_simulado % 29 == 0)
-            else (1350.0 if (tick_simulado % 41 == 0) else 0.0)
+            else (780.0 if (tick_simulado % 41 == 0) else 0.0)
         )
         return round(base + oscilacao + pico_snipe, 2)
 
-    def avaliar_sinal_snipe(self, preco_atual: float) -> Optional[str]:
+    def _atualizar_leitura_mercado(self, preco_atual: float):
         self.precos_historico.append(preco_atual)
         if len(self.precos_historico) > self.cfg.janela_media:
             self.precos_historico.pop(0)
 
+        self.estado.preco_btc = preco_atual
+
+        if len(self.precos_historico) < self.cfg.janela_media:
+            media_parcial = sum(self.precos_historico) / len(self.precos_historico)
+            self.estado.media_btc = round(media_parcial, 2)
+            self.estado.desvio_pct = 0.0
+            self.estado.clima_mercado = "AQUECENDO LEITURA"
+            self.estado.perspectiva_snipe = (
+                f"Amostra {len(self.precos_historico)}/{self.cfg.janela_media} candles/ticks"
+            )
+            return
+
+        media = sum(self.precos_historico) / len(self.precos_historico)
+        desvio_pct = ((preco_atual - media) / media) * 100.0 if media > 0 else 0.0
+
+        self.estado.media_btc = round(media, 2)
+        self.estado.desvio_pct = round(desvio_pct, 2)
+
+        if desvio_pct <= -0.80:
+            self.estado.clima_mercado = "FRACO / PRESSÃO DE QUEDA"
+        elif desvio_pct >= 0.80:
+            self.estado.clima_mercado = "FORTE / ESTICADO NA ALTA"
+        else:
+            self.estado.clima_mercado = "LATERAL / CONTIDO"
+
+        alvo_queda = -abs(self.cfg.gatilho_queda_pct)
+        if self.cfg.permitir_compra:
+            if desvio_pct <= alvo_queda:
+                self.estado.perspectiva_snipe = (
+                    f"Gatilho BUY atingido ({desvio_pct:+.2f}% <= {alvo_queda:.2f}%)"
+                )
+            else:
+                falta = abs(alvo_queda - desvio_pct)
+                self.estado.perspectiva_snipe = (
+                    f"Espera queda até {alvo_queda:.2f}% vs média (atual {desvio_pct:+.2f}%, faltam {falta:.2f}%)"
+                )
+        else:
+            self.estado.perspectiva_snipe = "Compras desativadas na configuração"
+
+    def avaliar_sinal_snipe(self) -> Optional[str]:
         if len(self.precos_historico) < self.cfg.janela_media:
             return None
 
-        media = sum(self.precos_historico) / len(self.precos_historico)
-        if media <= 0:
-            return None
-
-        desvio_pct = ((preco_atual - media) / media) * 100.0
-
+        desvio_pct = self.estado.desvio_pct
         if self.cfg.permitir_compra and desvio_pct <= -abs(self.cfg.gatilho_queda_pct):
             return "BUY"
-
         if self.cfg.permitir_venda and desvio_pct >= abs(self.cfg.gatilho_alta_pct):
             return "SELL"
-
         return None
 
     def abrir_posicao(self, lado: str, preco: float, agora: datetime):
@@ -187,9 +239,13 @@ class RoboSnipe:
             stop_usd=self.cfg.stop_usd,
             aberto_em=agora.strftime("%Y-%m-%d %H:%M:%S"),
         )
+        self.estado.status_decisao = f"SNIPE {lado}"
+        self.estado.motivo_decisao = (
+            f"Desvio de {self.estado.desvio_pct:+.2f}% disparou entrada única de ${tamanho:.2f}."
+        )
         self._salvar_estado()
         print(
-            f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) @ ${preco:.2f} | "
+            f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) BTC @ ${preco:.2f} | "
             f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} | Stop: -${self.cfg.stop_usd:.2f}",
             flush=True,
         )
@@ -205,6 +261,11 @@ class RoboSnipe:
             variacao_pct = (pos.preco_entrada - preco_atual) / pos.preco_entrada
 
         pnl_atual_usd = pos.tamanho_usd * variacao_pct
+        self.estado.status_decisao = "EM OPERAÇÃO"
+        self.estado.motivo_decisao = (
+            f"1 posição {pos.lado} aberta desde ${pos.preco_entrada:.2f} | "
+            f"PnL flutuante: ${pnl_atual_usd:+.2f} (Alvo +${pos.alvo_usd:.2f} / Stop -${pos.stop_usd:.2f})"
+        )
 
         if pnl_atual_usd >= pos.alvo_usd:
             self._fechar_posicao(round(pos.alvo_usd, 2), pos.preco_entrada, preco_atual, agora, "ALVO")
@@ -237,6 +298,10 @@ class RoboSnipe:
                 "pnl": round(pnl_realizado_usd, 2),
             }
         )
+        self.estado.status_decisao = f"FECHOU ({motivo})"
+        self.estado.motivo_decisao = (
+            f"Encerrado em ${preco_saida:.2f} com ${pnl_realizado_usd:+.2f}; posição liberada."
+        )
 
         self._salvar_estado()
         print(
@@ -248,9 +313,8 @@ class RoboSnipe:
 
     def resumo_placar(self) -> str:
         return (
+            f"BTC: ${self.estado.preco_btc:.2f} | "
             f"Banca: ${self.banca_atual():.2f} | "
-            f"Ganho: +${self.estado.ganho_dia_usd:.2f} | "
-            f"Perda: -${self.estado.perda_dia_usd:.2f} | "
             f"Saldo Dia: ${self.estado.saldo_dia_usd:+.2f} | "
             f"A/E: {self.estado.acertos_dia}/{self.estado.erros_dia} | "
             f"Status: {'TRAVADO (' + self.estado.motivo_bloqueio + ')' if self.estado.bloqueado_hoje else 'ATIVO'}"
@@ -259,23 +323,41 @@ class RoboSnipe:
     def passo(self, tick_simulado: int = 0, agora_override: Optional[datetime] = None):
         agora = agora_override or datetime.now()
         self._verificar_novo_dia(self.estado, agora)
+        self.estado.ultima_atualizacao = agora.strftime("%H:%M:%S")
 
         preco = self.obter_preco_mercado(tick_simulado)
+        self._atualizar_leitura_mercado(preco)
 
         if self.estado.posicao is not None:
             self.gerenciar_posicao_aberta(preco, agora)
+            self._salvar_estado()
             return
 
         if not self.dentro_da_janela_ativa(agora):
+            self.estado.status_decisao = "JANELA FECHADA"
+            self.estado.motivo_decisao = (
+                "Fora das 06:00–23:59:59 (fechado entre 00:00 e 05:59:59); não abre nova entrada."
+            )
+            self._salvar_estado()
             return
 
-        liberado, _ = self.checar_travas_diarias()
+        liberado, motivo_trava = self.checar_travas_diarias()
         if not liberado:
+            self.estado.status_decisao = "TRAVADO"
+            self.estado.motivo_decisao = motivo_trava
+            self._salvar_estado()
             return
 
-        sinal = self.avaliar_sinal_snipe(preco)
+        sinal = self.avaliar_sinal_snipe()
         if sinal:
             self.abrir_posicao(sinal, preco, agora)
+        else:
+            self.estado.status_decisao = "ESPERANDO SNIPE"
+            self.estado.motivo_decisao = (
+                f"Não entrou: BTC em ${preco:.2f} vs média ${self.estado.media_btc:.2f} "
+                f"({self.estado.desvio_pct:+.2f}%). {self.estado.perspectiva_snipe}."
+            )
+            self._salvar_estado()
 
 
 robo = RoboSnipe(ConfigRobo())
@@ -304,7 +386,7 @@ def painel_robo():
     pos_html = (
         f"<span style='color:#38bdf8;font-weight:700;'>{pos.lado}</span> @ ${pos.preco_entrada:.2f}"
         if pos
-        else "<span style='color:#94a3b8;'>Livre</span>"
+        else "<span style='color:#94a3b8;'>Livre (1 max)</span>"
     )
 
     if robo.estado.bloqueado_hoje:
@@ -319,6 +401,14 @@ def painel_robo():
         badge_texto = f"ATIVO ({robo.cfg.modo})"
 
     saldo_cor = "#4ade80" if robo.estado.saldo_dia_usd >= 0 else "#f87171"
+
+    clima = robo.estado.clima_mercado
+    if "FRACO" in clima:
+        clima_cor = "#f87171"
+    elif "FORTE" in clima:
+        clima_cor = "#4ade80"
+    else:
+        clima_cor = "#fbbf24"
 
     linhas_html = ""
     for item in reversed(robo.estado.historico[-20:]):
@@ -359,7 +449,7 @@ def painel_robo():
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       padding: 24px;
     }}
-    .container {{ max-width: 980px; margin: 0 auto; }}
+    .container {{ max-width: 1020px; margin: 0 auto; }}
     .topbar {{
       display: flex; justify-content: space-between; align-items: center;
       margin-bottom: 14px; gap: 12px; flex-wrap: wrap;
@@ -371,20 +461,21 @@ def painel_robo():
     }}
     .subbar {{
       background: #111827; border: 1px solid #1e293b; border-radius: 10px;
-      padding: 12px 16px; margin-bottom: 16px; font-size: 13px; color: #94a3b8;
-      line-height: 1.5;
+      padding: 14px 16px; margin-bottom: 16px; font-size: 13px; color: #cbd5e1;
+      line-height: 1.6;
     }}
-    .subbar strong {{ color: #e2e8f0; }}
+    .subbar strong {{ color: #f8fafc; }}
     .grid-4 {{
       display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 12px; margin-bottom: 18px;
+      gap: 12px; margin-bottom: 16px;
     }}
-    @media (max-width: 720px) {{ .grid-4 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
+    @media (max-width: 760px) {{ .grid-4 {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} }}
     .card {{
       background: #111827; border: 1px solid #1e293b; border-radius: 10px; padding: 14px;
     }}
     .card-label {{ font-size: 12px; color: #94a3b8; margin-bottom: 6px; }}
     .card-value {{ font-size: 20px; font-weight: 700; color: #f8fafc; }}
+    .card-sub {{ font-size: 12px; color: #94a3b8; margin-top: 4px; }}
     .table-wrap {{
       background: #111827; border: 1px solid #1e293b; border-radius: 10px; overflow-x: auto;
     }}
@@ -404,34 +495,41 @@ def painel_robo():
 <body>
   <div class="container">
     <div class="topbar">
-      <div class="title">Robo3-btc — Snipe &amp; Placar Diário</div>
+      <div class="title">Robo3-btc — {robo.cfg.ativo} Snipe &amp; Placar Diário</div>
       <div class="badge">{badge_texto}</div>
     </div>
 
     <div class="subbar">
-      <div><strong>ESTRATÉGIA MONITORADA</strong></div>
-      <div>Snipe 1 posição por vez | Janela: <strong>06:00–00:00</strong> | Alvo: <strong>+${robo.cfg.alvo_usd:.2f}</strong> | Stop: <strong>-${robo.cfg.stop_usd:.2f}</strong> | Trava Dia: <strong>-${robo.cfg.limite_perda_dia_usd:.2f}</strong> / Meta: <strong>+${robo.cfg.meta_lucro_dia_usd:.2f}</strong></div>
+      <div><strong>LEITURA ATUAL DO MERCADO ({robo.cfg.ativo})</strong> — Atualizado às <strong>{robo.estado.ultima_atualizacao}</strong></div>
+      <div>Clima: <strong style="color:{clima_cor};">{clima}</strong> | Média ({robo.cfg.janela_media}): <strong>${robo.estado.media_btc:.2f}</strong> | Desvio: <strong>{robo.estado.desvio_pct:+.2f}%</strong></div>
+      <div><strong>Perspectiva de Entrada (Snipe):</strong> {robo.estado.perspectiva_snipe}</div>
+      <div><strong>Decisão do Robô ({robo.estado.status_decisao}):</strong> {robo.estado.motivo_decisao}</div>
+      <div style="color:#94a3b8;margin-top:4px;">Janela: <strong>Aberta 06:00–23:59:59</strong> / Fechada 00:00–05:59:59 | Alvo: <strong>+${robo.cfg.alvo_usd:.2f}</strong> | Stop: <strong>-${robo.cfg.stop_usd:.2f}</strong> | Trava Dia: <strong>-${robo.cfg.limite_perda_dia_usd:.2f}</strong> / Meta: <strong>+${robo.cfg.meta_lucro_dia_usd:.2f}</strong></div>
     </div>
 
     <div class="grid-4">
       <div class="card">
-        <div class="card-label">Saldo do Dia ($)</div>
-        <div class="card-value" style="color:{saldo_cor};">${robo.estado.saldo_dia_usd:+.2f}</div>
+        <div class="card-label">Preço Bitcoin ({robo.cfg.ativo})</div>
+        <div class="card-value">${robo.estado.preco_btc:.2f}</div>
+        <div class="card-sub">Desvio: {robo.estado.desvio_pct:+.2f}% vs média</div>
       </div>
       <div class="card">
-        <div class="card-label">Banca Atual / Acertos-Erros</div>
-        <div class="card-value">${robo.banca_atual():.2f} <span style="font-size:13px;color:#94a3b8;">({robo.estado.acertos_dia}A / {robo.estado.erros_dia}E)</span></div>
+        <div class="card-label">Saldo do Dia ($)</div>
+        <div class="card-value" style="color:{saldo_cor};">${robo.estado.saldo_dia_usd:+.2f}</div>
+        <div class="card-sub">Banca: ${robo.banca_atual():.2f} ({robo.estado.acertos_dia}A / {robo.estado.erros_dia}E)</div>
       </div>
       <div class="card">
         <div class="card-label">Ganho / Perda Hoje</div>
-        <div class="card-value" style="font-size:16px;">
+        <div class="card-value" style="font-size:17px;">
           <span style="color:#4ade80;">+${robo.estado.ganho_dia_usd:.2f}</span> /
           <span style="color:#f87171;">-${robo.estado.perda_dia_usd:.2f}</span>
         </div>
+        <div class="card-sub">Lote snipe: ${robo.cfg.entrada_usd:.2f} (1x)</div>
       </div>
       <div class="card">
-        <div class="card-label">Posição Aberta</div>
+        <div class="card-label">Posição / Estado</div>
         <div class="card-value" style="font-size:16px;">{pos_html}</div>
+        <div class="card-sub">{robo.estado.status_decisao}</div>
       </div>
     </div>
 
