@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Laboratorio Fase 10")
+app = FastAPI(title="Robo3-btc Filtro Rigido >=70%")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -32,7 +32,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
             url,
             params=params,
             headers={
-                "User-Agent": "Robo3-btc-Lab10/1.0",
+                "User-Agent": "Robo3-btc-Lab70/1.0",
                 "Accept": "application/json",
             },
             timeout=10,
@@ -89,6 +89,8 @@ def simular(
         c = candles[i]
         prev = candles[i - 1]
         closes = [x["close"] for x in candles[: i + 1]]
+        highs_10 = [x["high"] for x in candles[i - 10 : i]]
+        amps_8 = [max(x["high"] - x["low"], 1e-9) for x in candles[i - 9 : i - 1]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -140,28 +142,7 @@ def simular(
         amplitude = max(c["high"] - c["low"], 1e-9)
         forca_fechamento = (c["close"] - c["low"]) / amplitude
 
-        if estrategia == "ema_9_21":
-            ema9_atual = calcular_ema(closes[-30:], 9)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema9_ant = calcular_ema(closes[-31:-1], 9)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
-                entrar = True
-
-        elif estrategia == "ema_8_21_forca_verde":
-            ema8_atual = calcular_ema(closes[-28:], 8)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema8_ant = calcular_ema(closes[-29:-1], 8)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema8_ant <= ema21_ant
-                and ema8_atual > ema21_atual
-                and forca_fechamento >= 0.55
-                and c["close"] > c["open"]
-            ):
-                entrar = True
-
-        elif estrategia == "ema_10_21_forca_verde":
+        if estrategia == "d_base":
             ema10_atual = calcular_ema(closes[-32:], 10)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema10_ant = calcular_ema(closes[-33:-1], 10)
@@ -174,34 +155,7 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia == "ema_11_21_forca_verde":
-            ema11_atual = calcular_ema(closes[-34:], 11)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema11_ant = calcular_ema(closes[-35:-1], 11)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema11_ant <= ema21_ant
-                and ema11_atual > ema21_atual
-                and forca_fechamento >= 0.55
-                and c["close"] > c["open"]
-            ):
-                entrar = True
-
-        elif estrategia == "vav_base":
-            ema10_atual = calcular_ema(closes[-32:], 10)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema10_ant = calcular_ema(closes[-33:-1], 10)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema10_ant <= ema21_ant
-                and ema10_atual > ema21_atual
-                and forca_fechamento >= 0.55
-                and c["close"] > c["open"]
-                and prev["close"] > prev["open"]
-            ):
-                entrar = True
-
-        elif estrategia == "vav11_base":
+        elif estrategia == "vav11_16_base":
             ema11_atual = calcular_ema(closes[-34:], 11)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema11_ant = calcular_ema(closes[-35:-1], 11)
@@ -215,36 +169,27 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia in (
-            "vav11_16_base",
-            "vav11_17_stop60",
-            "vav11_16_stop65",
-        ):
-            ema11_atual = calcular_ema(closes[-34:], 11)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema11_ant = calcular_ema(closes[-35:-1], 11)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema11_ant <= ema21_ant
-                and ema11_atual > ema21_atual
-                and forca_fechamento >= 0.55
-                and c["close"] > c["open"]
-                and prev["close"] > prev["open"]
-            ):
+        elif estrategia == "quebra_max_10h":
+            max10 = max(highs_10)
+            if c["close"] > max10:
                 entrar = True
 
-        elif estrategia == "vav10_16_stop60":
-            ema10_atual = calcular_ema(closes[-32:], 10)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema10_ant = calcular_ema(closes[-33:-1], 10)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema10_ant <= ema21_ant
-                and ema10_atual > ema21_atual
-                and forca_fechamento >= 0.55
-                and c["close"] > c["open"]
-                and prev["close"] > prev["open"]
-            ):
+        elif estrategia == "compressao_expansao":
+            amp_prev = max(prev["high"] - prev["low"], 1e-9)
+            media_amp_8 = sum(amps_8) / len(amps_8)
+            if amp_prev <= media_amp_8 * 0.65 and c["close"] > prev["high"]:
+                entrar = True
+
+        elif estrategia == "reversao_3_velas":
+            c1 = candles[i - 3]
+            c2 = candles[i - 2]
+            c3 = candles[i - 1]
+            tres_vermelhas = (
+                c1["close"] < c1["open"]
+                and c2["close"] < c2["open"]
+                and c3["close"] < c3["open"]
+            )
+            if tres_vermelhas and c["close"] > c["open"] and c["close"] > c3["high"]:
                 entrar = True
 
         if entrar:
@@ -256,7 +201,7 @@ def simular(
     total_trades = acertos + erros
     taxa_acerto = round((acertos / total_trades) * 100.0, 1) if total_trades > 0 else 0.0
     lucro_liquido = round(banca - banca_inicial, 2)
-    aprovada = taxa_acerto > 50.0 and lucro_liquido > 0
+    aprovada = taxa_acerto >= 70.0 and lucro_liquido > 0
 
     return {
         "aprovada": aprovada,
@@ -284,80 +229,45 @@ def gerar_relatorio_texto() -> str:
 
         testes = [
             (
-                "APROVADO [M] - Cruzamento EMA 9 x 21 | Alvo +1.5% / Stop -0.7%",
-                "ema_9_21",
-                1.50,
-                0.70,
-                "APROVADO [M]",
-            ),
-            (
-                "APROVADO [V] - EMA 8 x 21 + Forca + Vela Verde | Alvo +1.5% / Stop -0.7%",
-                "ema_8_21_forca_verde",
-                1.50,
-                0.70,
-                "APROVADO [V]",
-            ),
-            (
-                "APROVADO [D] - EMA 10 x 21 + Forca + Vela Verde | Alvo +1.5% / Stop -0.7%",
-                "ema_10_21_forca_verde",
+                "APROVADO [D] - EMA 10x21 + Forca + Verde | Alvo +1.5% / Stop -0.7%",
+                "d_base",
                 1.50,
                 0.70,
                 "APROVADO [D]",
             ),
             (
-                "APROVADO [E11] - EMA 11 x 21 + Forca + Vela Verde | Alvo +1.5% / Stop -0.7%",
-                "ema_11_21_forca_verde",
-                1.50,
-                0.70,
-                "APROVADO [E11]",
-            ),
-            (
-                "APROVADO [VAV] - [D] + Vela Anterior Verde | Alvo +1.5% / Stop -0.7%",
-                "vav_base",
-                1.50,
-                0.70,
-                "APROVADO [VAV]",
-            ),
-            (
-                "APROVADO [VAV11] - EMA 11 x 21 + [VAV] | Alvo +1.5% / Stop -0.6%",
-                "vav11_base",
-                1.50,
-                0.60,
-                "APROVADO [VAV11]",
-            ),
-            (
-                "APROVADO [VAV11_16] - [VAV11] com Alvo +1.6% / Stop -0.6%",
+                "APROVADO [VAV11_16] - EMA 11x21 + [VAV] | Alvo +1.6% / Stop -0.6%",
                 "vav11_16_base",
                 1.60,
                 0.60,
                 "APROVADO [VAV11_16]",
             ),
             (
-                "TESTE 1 - [VAV11_16] com Alvo +1.7% / Stop -0.6%",
-                "vav11_17_stop60",
-                1.70,
-                0.60,
+                "NOVO 1 - Quebra Maxima 10h | Alvo +1.5% / Stop -0.7%",
+                "quebra_max_10h",
+                1.50,
+                0.70,
                 None,
             ),
             (
-                "TESTE 2 - [VAV11_16] com Alvo +1.6% / Stop -0.65%",
-                "vav11_16_stop65",
-                1.60,
-                0.65,
+                "NOVO 2 - Compressao + Expansao | Alvo +1.5% / Stop -0.7%",
+                "compressao_expansao",
+                1.50,
+                0.70,
                 None,
             ),
             (
-                "TESTE 3 - [VAV] com Alvo +1.6% / Stop -0.6%",
-                "vav10_16_stop60",
-                1.60,
-                0.60,
+                "NOVO 3 - Reversao 3 Velas Vermelhas | Alvo +1.5% / Stop -0.7%",
+                "reversao_3_velas",
+                1.50,
+                0.70,
                 None,
             ),
         ]
 
         linhas = [
-            "APROVADOS: [M] | [V] | [D] | [E11] | [VAV] | [VAV11] | [VAV11_16]",
-            "LABORATORIO 30 DIAS BTC-USD (1h) - Meta: Acerto > 50% e Lucro > $0\n",
+            "APROVADOS (>=70%): [D] | [VAV] | [VAV11] | [VAV11_16]",
+            "LABORATORIO 30 DIAS BTC-USD (1h) - Meta Rigida: Acerto >= 70% e Lucro > $0\n",
         ]
         for titulo, cod, alvo, stop, rotulo_fixo in testes:
             res = simular(
@@ -373,7 +283,7 @@ def gerar_relatorio_texto() -> str:
             status = (
                 rotulo_fixo
                 if rotulo_fixo
-                else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
+                else ("APROVADA (>=70%)" if res["aprovada"] else "EM TESTE")
             )
             linhas.append("=" * 84)
             linhas.append(f"{titulo} -> [{status}]")
@@ -403,7 +313,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Laboratorio Fase 10 BTC</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio Rigido >=70% BTC</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
