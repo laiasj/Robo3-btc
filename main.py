@@ -1,13 +1,14 @@
 import time
 from datetime import datetime, timezone
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
+app = FastAPI(title="Robo3-btc Backtest")
+
+
 def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
-    """
-    Busca os últimos N dias de candles reais de BTC-USD na Coinbase Exchange.
-    granularity: 900 (15m), 3600 (1h), etc.
-    """
     url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
     agora = int(time.time())
     inicio_total = agora - (dias * 86400)
@@ -31,7 +32,6 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
         )
         resp.raise_for_status()
         for row in resp.json():
-            # Coinbase retorna: [time, low, high, open, close, volume]
             ts, low, high, open_p, close_p, vol = row
             candles_mapa[int(ts)] = {
                 "ts": int(ts),
@@ -71,14 +71,12 @@ def simular_estrategia(
         media = sum(x["close"] for x in janela) / janela_media
         max_recente = max(x["high"] for x in janela)
 
-        # 1. Gerencia posição aberta (máximo 1 posição por vez)
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
             preco_stop = posicao["entrada"] * (1.0 - stop_pct / 100.0)
             exposicao = posicao["lote"] * alavancagem
             custo_taxa = exposicao * (taxa_pct / 100.0)
 
-            # Stop avaliado primeiro no mínimo do candle (cenário conservador)
             if c["low"] <= preco_stop:
                 pnl = -(exposicao * (stop_pct / 100.0)) - custo_taxa
                 banca += pnl
@@ -115,7 +113,6 @@ def simular_estrategia(
                 max_drawdown_usd = dd
             continue
 
-        # 2. Entrada única a favor da tendência + rompimento da máxima recente
         if c["close"] > media and c["close"] > max_recente:
             lote_efetivo = min(lote_usd, max(0.0, banca))
             if lote_efetivo <= 1.0:
@@ -142,36 +139,14 @@ def simular_estrategia(
     }
 
 
-def imprimir_relatorio(titulo: str, res: dict):
-    print("\n" + "=" * 60)
-    print(titulo)
-    print("=" * 60)
-    print(f"Candles analisados : {res['candles_analisados']}")
-    print(f"Total de trades    : {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP)")
-    print(f"Taxa de acerto     : {res['taxa_acerto_pct']}%")
-    print(f"Banca inicial      : ${res['banca_inicial_usd']:+.2f}")
-    print(f"Banca final        : ${res['banca_final_usd']:+.2f}")
-    print(f"Lucro líquido      : ${res['lucro_liquido_usd']:+.2f}")
-    print(f"Drawdown máximo    : -${res['max_drawdown_usd']:.2f}")
-    print("-" * 60)
-    print("Últimos trades:")
-    for t in res["ultimos_trades"]:
-        print(
-            f"  {t['hora']} | {t['saida']:4s} | Ent: ${t['entrada']:.2f} -> "
-            f"Sai: ${t['saida_preco']:.2f} | PnL: ${t['pnl_usd']:+.2f}"
-        )
-
-
-if __name__ == "__main__":
-    print("Buscando 30 dias reais de BTC-USD (candles de 1h) na Coinbase...")
+def gerar_relatorio_texto() -> str:
     candles_1h = buscar_candles_30d(granularity=3600, dias=30)
-
     cenarios = [
-        ("Cenário A — Spot ($20 lote, 1x, Alvo +1.20% / Stop -0.60%)", 20.00, 1.0, 1.20, 0.60),
-        ("Cenário B — Alavancado ($20 lote, 3x, Alvo +1.20% / Stop -0.60%)", 20.00, 3.0, 1.20, 0.60),
-        ("Cenário C — Alvo mais curto ($20 lote, 3x, Alvo +0.80% / Stop -0.50%)", 20.00, 3.0, 0.80, 0.50),
+        ("Cenario A - Spot ($20 lote, 1x, Alvo +1.20% / Stop -0.60%)", 20.00, 1.0, 1.20, 0.60),
+        ("Cenario B - Alavancado ($20 lote, 3x, Alvo +1.20% / Stop -0.60%)", 20.00, 3.0, 1.20, 0.60),
+        ("Cenario C - Alvo curto ($20 lote, 3x, Alvo +0.80% / Stop -0.50%)", 20.00, 3.0, 0.80, 0.50),
     ]
-
+    linhas = [f"Backtest BTC-USD (30 dias, 1h) - {len(candles_1h)} candles\n"]
     for titulo, lote, lev, alvo, stop in cenarios:
         res = simular_estrategia(
             candles=candles_1h,
@@ -183,4 +158,33 @@ if __name__ == "__main__":
             stop_pct=stop,
             taxa_pct=0.10,
         )
-        imprimir_relatorio(titulo, res)
+        linhas.append("=" * 60)
+        linhas.append(titulo)
+        linhas.append("=" * 60)
+        linhas.append(f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP)")
+        linhas.append(f"Taxa de acerto: {res['taxa_acerto_pct']}%")
+        linhas.append(f"Banca inicial: ${res['banca_inicial_usd']:+.2f} -> Final: ${res['banca_final_usd']:+.2f}")
+        linhas.append(f"Lucro liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown max: -${res['max_drawdown_usd']:.2f}")
+        for t in res["ultimos_trades"][-5:]:
+            linhas.append(
+                f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
+            )
+        linhas.append("")
+    return "\n".join(linhas)
+
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    texto = gerar_relatorio_texto()
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="UTF-8"><title>Backtest Robo3-btc</title></head>
+<body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
+  <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
+</body>
+</html>"""
+
+
+@app.get("/texto", response_class=PlainTextResponse)
+def texto_puro():
+    return gerar_relatorio_texto()
