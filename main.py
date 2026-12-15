@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Laboratorio Fase 6")
+app = FastAPI(title="Robo3-btc Laboratorio Fase 7")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -32,7 +32,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
             url,
             params=params,
             headers={
-                "User-Agent": "Robo3-btc-Lab6/1.0",
+                "User-Agent": "Robo3-btc-Lab7/1.0",
                 "Accept": "application/json",
             },
             timeout=10,
@@ -87,6 +87,7 @@ def simular(
 
     for i in range(55, len(candles)):
         c = candles[i]
+        prev = candles[i - 1]
         closes = [x["close"] for x in candles[: i + 1]]
 
         if posicao is not None:
@@ -160,7 +161,7 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia in ("ema_10_21_forca_verde", "ema_10_21_forca_verde_alvo17"):
+        elif estrategia == "ema_10_21_forca_verde":
             ema10_atual = calcular_ema(closes[-32:], 10)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema10_ant = calcular_ema(closes[-33:-1], 10)
@@ -173,20 +174,7 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia == "ema_10_21_forca65_verde":
-            ema10_atual = calcular_ema(closes[-32:], 10)
-            ema21_atual = calcular_ema(closes[-45:], 21)
-            ema10_ant = calcular_ema(closes[-33:-1], 10)
-            ema21_ant = calcular_ema(closes[-46:-1], 21)
-            if (
-                ema10_ant <= ema21_ant
-                and ema10_atual > ema21_atual
-                and forca_fechamento >= 0.65
-                and c["close"] > c["open"]
-            ):
-                entrar = True
-
-        elif estrategia == "ema_11_21_forca_verde":
+        elif estrategia in ("ema_11_21_forca_verde", "ema_11_21_forca_verde_stop60"):
             ema11_atual = calcular_ema(closes[-34:], 11)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema11_ant = calcular_ema(closes[-35:-1], 11)
@@ -196,6 +184,33 @@ def simular(
                 and ema11_atual > ema21_atual
                 and forca_fechamento >= 0.55
                 and c["close"] > c["open"]
+            ):
+                entrar = True
+
+        elif estrategia == "ema_12_21_forca_verde":
+            ema12_atual = calcular_ema(closes[-35:], 12)
+            ema21_atual = calcular_ema(closes[-45:], 21)
+            ema12_ant = calcular_ema(closes[-36:-1], 12)
+            ema21_ant = calcular_ema(closes[-46:-1], 21)
+            if (
+                ema12_ant <= ema21_ant
+                and ema12_atual > ema21_atual
+                and forca_fechamento >= 0.55
+                and c["close"] > c["open"]
+            ):
+                entrar = True
+
+        elif estrategia == "ema_10_21_forca_verde_prev":
+            ema10_atual = calcular_ema(closes[-32:], 10)
+            ema21_atual = calcular_ema(closes[-45:], 21)
+            ema10_ant = calcular_ema(closes[-33:-1], 10)
+            ema21_ant = calcular_ema(closes[-46:-1], 21)
+            if (
+                ema10_ant <= ema21_ant
+                and ema10_atual > ema21_atual
+                and forca_fechamento >= 0.55
+                and c["close"] > c["open"]
+                and prev["close"] > prev["open"]
             ):
                 entrar = True
 
@@ -257,22 +272,29 @@ def gerar_relatorio_texto() -> str:
                 "APROVADO [D]",
             ),
             (
-                "TESTE 1 - [D] + Forca Forte (>=0.65) | Alvo +1.5% / Stop -0.7%",
-                "ema_10_21_forca65_verde",
+                "APROVADO [E11] - EMA 11 x 21 + Forca + Candle Verde | Alvo +1.5% / Stop -0.7%",
+                "ema_11_21_forca_verde",
+                1.50,
+                0.70,
+                "APROVADO [E11]",
+            ),
+            (
+                "TESTE 1 - EMA 12 x 21 + Forca + Candle Verde | Alvo +1.5% / Stop -0.7%",
+                "ema_12_21_forca_verde",
                 1.50,
                 0.70,
                 None,
             ),
             (
-                "TESTE 2 - [D] com Alvo +1.7% / Stop -0.7%",
-                "ema_10_21_forca_verde_alvo17",
-                1.70,
-                0.70,
+                "TESTE 2 - [E11] com Alvo +1.5% / Stop -0.6%",
+                "ema_11_21_forca_verde_stop60",
+                1.50,
+                0.60,
                 None,
             ),
             (
-                "TESTE 3 - EMA 11 x 21 + Forca + Candle Verde | Alvo +1.5% / Stop -0.7%",
-                "ema_11_21_forca_verde",
+                "TESTE 3 - [D] + Candle Anterior Verde | Alvo +1.5% / Stop -0.7%",
+                "ema_10_21_forca_verde_prev",
                 1.50,
                 0.70,
                 None,
@@ -280,7 +302,7 @@ def gerar_relatorio_texto() -> str:
         ]
 
         linhas = [
-            "APROVADOS: [M] EMA 9x21 | [V] EMA 8x21+Forca+Verde | [D] EMA 10x21+Forca+Verde",
+            "APROVADOS: [M] EMA 9x21 | [V] EMA 8x21+F+V | [D] EMA 10x21+F+V | [E11] EMA 11x21+F+V",
             "LABORATORIO 30 DIAS BTC-USD (1h) - Meta: Acerto > 50% e Lucro > $0\n",
         ]
         for titulo, cod, alvo, stop, rotulo_fixo in testes:
@@ -299,9 +321,9 @@ def gerar_relatorio_texto() -> str:
                 if rotulo_fixo
                 else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
             )
-            linhas.append("=" * 78)
+            linhas.append("=" * 80)
             linhas.append(f"{titulo} -> [{status}]")
-            linhas.append("=" * 78)
+            linhas.append("=" * 80)
             linhas.append(
                 f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP) | Acerto: {res['taxa_acerto_pct']}%"
             )
@@ -327,7 +349,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Laboratorio Fase 6 BTC</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio Fase 7 BTC</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
