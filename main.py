@@ -1,11 +1,16 @@
 import json
 import os
+import threading
+import time as time_mod
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time
 from typing import Optional
 
+from fastapi import FastAPI
+
 
 ARQUIVO_PLACAR = "placar_diario.json"
+app = FastAPI(title="Robo Snipe")
 
 
 @dataclass
@@ -17,12 +22,12 @@ class ConfigRobo:
     stop_usd: float = 1.00
     limite_perda_dia_usd: float = 4.00
     meta_lucro_dia_usd: float = 6.00
-
     janela_media: int = 20
     gatilho_queda_pct: float = 1.20
     gatilho_alta_pct: float = 1.20
     permitir_compra: bool = True
     permitir_venda: bool = False
+    intervalo_loop_seg: int = 10
 
 
 @dataclass
@@ -179,7 +184,8 @@ class RoboSnipe:
         self._salvar_estado()
         print(
             f"[{agora.strftime('%H:%M:%S')}] SNIPE ABERTO ({lado}) @ ${preco:.2f} | "
-            f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} | Stop: -${self.cfg.stop_usd:.2f}"
+            f"Lote: ${tamanho:.2f} | Alvo: +${self.cfg.alvo_usd:.2f} | Stop: -${self.cfg.stop_usd:.2f}",
+            flush=True,
         )
 
     def gerenciar_posicao_aberta(self, preco_atual: float, agora: datetime):
@@ -214,7 +220,8 @@ class RoboSnipe:
         self._salvar_estado()
         print(
             f"[{agora.strftime('%H:%M:%S')}] FECHADO ({motivo}) @ ${preco_saida:.2f} | "
-            f"PnL: ${pnl_realizado_usd:+.2f} | {self.resumo_placar()}"
+            f"PnL: ${pnl_realizado_usd:+.2f} | {self.resumo_placar()}",
+            flush=True,
         )
         self.checar_travas_diarias()
 
@@ -250,27 +257,26 @@ class RoboSnipe:
             self.abrir_posicao(sinal, preco, agora)
 
 
-def rodar_teste_rapido(robo: RoboSnipe, ciclos: int = 120):
-    print("=== INICIANDO TESTE DO ROBÔ SNIPE ($50 | 06:00-00:00 | 1 POSIÇÃO) ===")
-    for i in range(ciclos):
-        hora_simulada = datetime.now().replace(hour=10, minute=0, second=0)
-        robo.passo(tick_simulado=i, agora_override=hora_simulada)
-        if robo.estado.bloqueado_hoje:
-            print("Robô travou automaticamente pela regra do dia.")
-            break
-    print("=== FIM DO TESTE ===")
-    print(robo.resumo_placar())
+robo = RoboSnipe(ConfigRobo())
 
 
-if __name__ == "__main__":
-    config = ConfigRobo(
-        modo="SIMULACAO",
-        banca_inicial_usd=50.00,
-        entrada_usd=5.00,
-        alvo_usd=2.00,
-        stop_usd=1.00,
-        limite_perda_dia_usd=4.00,
-        meta_lucro_dia_usd=6.00,
-    )
-    robo = RoboSnipe(config)
-    rodar_teste_rapido(robo, ciclos=120)
+def _loop_robo():
+    tick = 0
+    while True:
+        try:
+            robo.passo(tick_simulado=tick)
+            tick += 1
+        except Exception as exc:
+            print(f"[ERRO LOOP] {exc}", flush=True)
+        time_mod.sleep(robo.cfg.intervalo_loop_seg)
+
+
+@app.on_event("startup")
+def ao_iniciar():
+    t = threading.Thread(target=_loop_robo, daemon=True)
+    t.start()
+
+
+@app.get("/")
+def raiz():
+    return {"status": "ok", "placar": robo.resumo_placar()}
