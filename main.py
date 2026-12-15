@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Laboratorio Fase 9")
+app = FastAPI(title="Robo3-btc Laboratorio Fase 10")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -32,7 +32,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
             url,
             params=params,
             headers={
-                "User-Agent": "Robo3-btc-Lab9/1.0",
+                "User-Agent": "Robo3-btc-Lab10/1.0",
                 "Accept": "application/json",
             },
             timeout=10,
@@ -201,7 +201,7 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia in ("vav11_base", "vav11_stop50", "vav11_alvo16"):
+        elif estrategia == "vav11_base":
             ema11_atual = calcular_ema(closes[-34:], 11)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema11_ant = calcular_ema(closes[-35:-1], 11)
@@ -215,7 +215,25 @@ def simular(
             ):
                 entrar = True
 
-        elif estrategia == "vav10_stop60":
+        elif estrategia in (
+            "vav11_16_base",
+            "vav11_17_stop60",
+            "vav11_16_stop65",
+        ):
+            ema11_atual = calcular_ema(closes[-34:], 11)
+            ema21_atual = calcular_ema(closes[-45:], 21)
+            ema11_ant = calcular_ema(closes[-35:-1], 11)
+            ema21_ant = calcular_ema(closes[-46:-1], 21)
+            if (
+                ema11_ant <= ema21_ant
+                and ema11_atual > ema21_atual
+                and forca_fechamento >= 0.55
+                and c["close"] > c["open"]
+                and prev["close"] > prev["open"]
+            ):
+                entrar = True
+
+        elif estrategia == "vav10_16_stop60":
             ema10_atual = calcular_ema(closes[-32:], 10)
             ema21_atual = calcular_ema(closes[-45:], 21)
             ema10_ant = calcular_ema(closes[-33:-1], 10)
@@ -308,30 +326,37 @@ def gerar_relatorio_texto() -> str:
                 "APROVADO [VAV11]",
             ),
             (
-                "TESTE 1 - [VAV11] com Alvo +1.5% / Stop -0.5%",
-                "vav11_stop50",
-                1.50,
-                0.50,
-                None,
+                "APROVADO [VAV11_16] - [VAV11] com Alvo +1.6% / Stop -0.6%",
+                "vav11_16_base",
+                1.60,
+                0.60,
+                "APROVADO [VAV11_16]",
             ),
             (
-                "TESTE 2 - [VAV11] com Alvo +1.6% / Stop -0.6%",
-                "vav11_alvo16",
-                1.60,
+                "TESTE 1 - [VAV11_16] com Alvo +1.7% / Stop -0.6%",
+                "vav11_17_stop60",
+                1.70,
                 0.60,
                 None,
             ),
             (
-                "TESTE 3 - [VAV] com Alvo +1.5% / Stop -0.6%",
-                "vav10_stop60",
-                1.50,
+                "TESTE 2 - [VAV11_16] com Alvo +1.6% / Stop -0.65%",
+                "vav11_16_stop65",
+                1.60,
+                0.65,
+                None,
+            ),
+            (
+                "TESTE 3 - [VAV] com Alvo +1.6% / Stop -0.6%",
+                "vav10_16_stop60",
+                1.60,
                 0.60,
                 None,
             ),
         ]
 
         linhas = [
-            "APROVADOS: [M] | [V] | [D] | [E11] | [VAV] | [VAV11]",
+            "APROVADOS: [M] | [V] | [D] | [E11] | [VAV] | [VAV11] | [VAV11_16]",
             "LABORATORIO 30 DIAS BTC-USD (1h) - Meta: Acerto > 50% e Lucro > $0\n",
         ]
         for titulo, cod, alvo, stop, rotulo_fixo in testes:
@@ -350,9 +375,9 @@ def gerar_relatorio_texto() -> str:
                 if rotulo_fixo
                 else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
             )
-            linhas.append("=" * 82)
+            linhas.append("=" * 84)
             linhas.append(f"{titulo} -> [{status}]")
-            linhas.append("=" * 82)
+            linhas.append("=" * 84)
             linhas.append(
                 f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP) | Acerto: {res['taxa_acerto_pct']}%"
             )
@@ -378,7 +403,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Laboratorio Fase 9 BTC</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio Fase 10 BTC</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
