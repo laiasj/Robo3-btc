@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Laboratorio M + Testes")
+app = FastAPI(title="Robo3-btc Laboratorio M")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -86,7 +86,7 @@ def simular(
         c = candles[i]
         closes = [x["close"] for x in candles[: i + 1]]
         highs_24 = [x["high"] for x in candles[i - 24 : i]]
-        lows_12 = [x["low"] for x in candles[i - 12 : i]]
+        highs_6 = [x["high"] for x in candles[i - 6 : i]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -139,14 +139,6 @@ def simular(
             if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
                 entrar = True
 
-        elif estrategia == "ema_12_26":
-            ema12_atual = calcular_ema(closes[-35:], 12)
-            ema26_atual = calcular_ema(closes[-50:], 26)
-            ema12_ant = calcular_ema(closes[-36:-1], 12)
-            ema26_ant = calcular_ema(closes[-51:-1], 26)
-            if ema12_ant <= ema26_ant and ema12_atual > ema26_atual:
-                entrar = True
-
         elif estrategia == "breakout_24h_forte":
             max24 = max(highs_24)
             amplitude = max(c["high"] - c["low"], 1e-9)
@@ -154,10 +146,17 @@ def simular(
             if c["close"] > max24 and posicao_fechamento >= 0.65:
                 entrar = True
 
-        elif estrategia == "fundo_12h_virada":
-            min12 = min(lows_12)
-            prev = candles[i - 1]
-            if prev["low"] <= min12 * 1.002 and c["close"] > c["open"] and c["close"] > prev["high"]:
+        elif estrategia == "ema_5_13":
+            ema5_atual = calcular_ema(closes[-20:], 5)
+            ema13_atual = calcular_ema(closes[-30:], 13)
+            ema5_ant = calcular_ema(closes[-21:-1], 5)
+            ema13_ant = calcular_ema(closes[-31:-1], 13)
+            if ema5_ant <= ema13_ant and ema5_atual > ema13_atual:
+                entrar = True
+
+        elif estrategia == "rompimento_6h_verde":
+            max6 = max(highs_6)
+            if c["close"] > max6 and c["close"] > c["open"]:
                 entrar = True
 
         if entrar:
@@ -197,9 +196,9 @@ def gerar_relatorio_texto() -> str:
 
         testes = [
             ("APROVADO [M] - Cruzamento EMA 9 x 21 | Alvo +1.5% / Stop -0.7%", "ema_9_21", 1.50, 0.70, True),
-            ("TESTE 1 - Cruzamento EMA 12 x 26 | Alvo +1.5% / Stop -0.7%", "ema_12_26", 1.50, 0.70, False),
-            ("TESTE 2 - Rompimento 24h Forte | Alvo +1.5% / Stop -0.7%", "breakout_24h_forte", 1.50, 0.70, False),
-            ("TESTE 3 - Fundo 12h + Virada Alta | Alvo +1.5% / Stop -0.7%", "fundo_12h_virada", 1.50, 0.70, False),
+            ("TESTE 1 - Rompimento 24h Forte | Alvo +1.5% / Stop -0.7%", "breakout_24h_forte", 1.50, 0.70, False),
+            ("TESTE 2 - Cruzamento EMA 5 x 13 | Alvo +1.5% / Stop -0.7%", "ema_5_13", 1.50, 0.70, False),
+            ("TESTE 3 - Rompimento 6h Verde | Alvo +1.5% / Stop -0.7%", "rompimento_6h_verde", 1.50, 0.70, False),
         ]
 
         linhas = [
@@ -217,7 +216,7 @@ def gerar_relatorio_texto() -> str:
                 stop_pct=stop,
                 taxa_pct=0.10,
             )
-            status = "APROVADO [M]" if (fixo_aprovado or res["aprovada"]) else ("PASSOU (>50%)" if res["aprovada"] else "EM TESTE")
+            status = "APROVADO [M]" if fixo_aprovado else ("APROVADA (>50%)" if res["aprovada"] else "EM TESTE")
             linhas.append("=" * 72)
             linhas.append(f"{titulo} -> [{status}]")
             linhas.append("=" * 72)
