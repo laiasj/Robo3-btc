@@ -7,6 +7,9 @@ import requests
 
 app = FastAPI(title="Robo3-btc Backtest")
 
+CACHE_SEGUNDOS = 300
+_cache_relatorio = {"texto": "", "expira_em": 0.0}
+
 
 def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
     url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
@@ -16,8 +19,9 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
 
     candles_mapa = {}
     cursor = inicio_total
+    requisicoes = 0
 
-    while cursor < agora:
+    while cursor < agora and requisicoes < 20:
         fim_bloco = min(cursor + passo_segundos, agora)
         params = {
             "granularity": granularity,
@@ -27,22 +31,25 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
         resp = requests.get(
             url,
             params=params,
-            headers={"User-Agent": "Robo3-btc-Backtest/1.0"},
-            timeout=15,
+            headers={"User-Agent": "Robo3-btc-Backtest/1.0", "Accept": "application/json"},
+            timeout=10,
         )
         resp.raise_for_status()
-        for row in resp.json():
-            ts, low, high, open_p, close_p, vol = row
-            candles_mapa[int(ts)] = {
-                "ts": int(ts),
-                "open": float(open_p),
-                "high": float(high_p),
-                "low": float(low_p),
-                "close": float(close_p),
-                "volume": float(vol),
-            }
+        dados = resp.json()
+        if isinstance(dados, list):
+            for row in dados:
+                if isinstance(row, list) and len(row) >= 5:
+                    ts, low, high, open_p, close_p = row[:5]
+                    candles_mapa[int(ts)] = {
+                        "ts": int(ts),
+                        "open": float(open_p),
+                        "high": float(high_p),
+                        "low": float(low_p),
+                        "close": float(close_p),
+                    }
         cursor = fim_bloco
-        time.sleep(0.15)
+        requisicoes += 1
+        time.sleep(0.1)
 
     return [candles_mapa[k] for k in sorted(candles_mapa.keys())]
 
@@ -135,42 +142,56 @@ def simular_estrategia(
         "banca_final_usd": round(banca, 2),
         "lucro_liquido_usd": round(banca - banca_inicial, 2),
         "max_drawdown_usd": round(max_drawdown_usd, 2),
-        "ultimos_trades": trades[-15:],
+        "ultimos_trades": trades[-10:],
     }
 
 
 def gerar_relatorio_texto() -> str:
-    candles_1h = buscar_candles_30d(granularity=3600, dias=30)
-    cenarios = [
-        ("Cenario A - Spot ($20 lote, 1x, Alvo +1.20% / Stop -0.60%)", 20.00, 1.0, 1.20, 0.60),
-        ("Cenario B - Alavancado ($20 lote, 3x, Alvo +1.20% / Stop -0.60%)", 20.00, 3.0, 1.20, 0.60),
-        ("Cenario C - Alvo curto ($20 lote, 3x, Alvo +0.80% / Stop -0.50%)", 20.00, 3.0, 0.80, 0.50),
-    ]
-    linhas = [f"Backtest BTC-USD (30 dias, 1h) - {len(candles_1h)} candles\n"]
-    for titulo, lote, lev, alvo, stop in cenarios:
-        res = simular_estrategia(
-            candles=candles_1h,
-            banca_inicial=50.00,
-            lote_usd=lote,
-            alavancagem=lev,
-            janela_media=20,
-            alvo_pct=alvo,
-            stop_pct=stop,
-            taxa_pct=0.10,
-        )
-        linhas.append("=" * 60)
-        linhas.append(titulo)
-        linhas.append("=" * 60)
-        linhas.append(f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP)")
-        linhas.append(f"Taxa de acerto: {res['taxa_acerto_pct']}%")
-        linhas.append(f"Banca inicial: ${res['banca_inicial_usd']:+.2f} -> Final: ${res['banca_final_usd']:+.2f}")
-        linhas.append(f"Lucro liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown max: -${res['max_drawdown_usd']:.2f}")
-        for t in res["ultimos_trades"][-5:]:
-            linhas.append(
-                f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
+    agora_ts = time.time()
+    if _cache_relatorio["texto"] and agora_ts < _cache_relatorio["expira_em"]:
+        return _cache_relatorio["texto"]
+
+    try:
+        candles_1h = buscar_candles_30d(granularity=3600, dias=30)
+        if len(candles_1h) < 25:
+            return f"Poucos candles retornados pela Coinbase ({len(candles_1h)}). Tente atualizar em instantes."
+
+        cenarios = [
+            ("Cenario A - Spot ($20 lote, 1x, Alvo +1.20% / Stop -0.60%)", 20.00, 1.0, 1.20, 0.60),
+            ("Cenario B - Alavancado ($20 lote, 3x, Alvo +1.20% / Stop -0.60%)", 20.00, 3.0, 1.20, 0.60),
+            ("Cenario C - Alvo curto ($20 lote, 3x, Alvo +0.80% / Stop -0.50%)", 20.00, 3.0, 0.80, 0.50),
+        ]
+        linhas = [f"Backtest BTC-USD (Coinbase 1h) - {len(candles_1h)} candles\n"]
+        for titulo, lote, lev, alvo, stop in cenarios:
+            res = simular_estrategia(
+                candles=candles_1h,
+                banca_inicial=50.00,
+                lote_usd=lote,
+                alavancagem=lev,
+                janela_media=20,
+                alvo_pct=alvo,
+                stop_pct=stop,
+                taxa_pct=0.10,
             )
-        linhas.append("")
-    return "\n".join(linhas)
+            linhas.append("=" * 60)
+            linhas.append(titulo)
+            linhas.append("=" * 60)
+            linhas.append(f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP)")
+            linhas.append(f"Taxa de acerto: {res['taxa_acerto_pct']}%")
+            linhas.append(f"Banca inicial: ${res['banca_inicial_usd']:+.2f} -> Final: ${res['banca_final_usd']:+.2f}")
+            linhas.append(f"Lucro liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown max: -${res['max_drawdown_usd']:.2f}")
+            for t in res["ultimos_trades"][-5:]:
+                linhas.append(
+                    f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
+                )
+            linhas.append("")
+
+        texto = "\n".join(linhas)
+        _cache_relatorio["texto"] = texto
+        _cache_relatorio["expira_em"] = agora_ts + CACHE_SEGUNDOS
+        return texto
+    except Exception as exc:
+        return f"Erro ao buscar/simular dados da Coinbase: {type(exc).__name__}: {exc}"
 
 
 @app.get("/", response_class=HTMLResponse)
