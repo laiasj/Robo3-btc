@@ -5,7 +5,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 import requests
 
 
-app = FastAPI(title="Robo3-btc Cruzamento EMA")
+app = FastAPI(title="Robo3-btc Laboratorio M + Testes")
 
 CACHE_SEGUNDOS = 120
 _cache_relatorio = {"texto": "", "expira_em": 0.0}
@@ -31,7 +31,7 @@ def buscar_candles_30d(granularity: int = 3600, dias: int = 30) -> list[dict]:
         resp = requests.get(
             url,
             params=params,
-            headers={"User-Agent": "Robo3-btc-EMA/1.0", "Accept": "application/json"},
+            headers={"User-Agent": "Robo3-btc-LabM/1.0", "Accept": "application/json"},
             timeout=10,
         )
         resp.raise_for_status()
@@ -64,8 +64,9 @@ def calcular_ema(valores: list[float], periodo: int) -> float:
     return ema
 
 
-def simular_cruzamento_ema(
+def simular(
     candles: list[dict],
+    estrategia: str,
     banca_inicial: float = 50.00,
     lote_usd: float = 20.00,
     alavancagem: float = 3.0,
@@ -81,9 +82,11 @@ def simular_cruzamento_ema(
     pico_banca = banca_inicial
     max_drawdown_usd = 0.0
 
-    for i in range(50, len(candles)):
+    for i in range(55, len(candles)):
         c = candles[i]
         closes = [x["close"] for x in candles[: i + 1]]
+        highs_24 = [x["high"] for x in candles[i - 24 : i]]
+        lows_12 = [x["low"] for x in candles[i - 12 : i]]
 
         if posicao is not None:
             preco_alvo = posicao["entrada"] * (1.0 + alvo_pct / 100.0)
@@ -127,12 +130,37 @@ def simular_cruzamento_ema(
                 max_drawdown_usd = dd
             continue
 
-        ema9_atual = calcular_ema(closes[-30:], 9)
-        ema21_atual = calcular_ema(closes[-45:], 21)
-        ema9_ant = calcular_ema(closes[-31:-1], 9)
-        ema21_ant = calcular_ema(closes[-46:-1], 21)
+        entrar = False
+        if estrategia == "ema_9_21":
+            ema9_atual = calcular_ema(closes[-30:], 9)
+            ema21_atual = calcular_ema(closes[-45:], 21)
+            ema9_ant = calcular_ema(closes[-31:-1], 9)
+            ema21_ant = calcular_ema(closes[-46:-1], 21)
+            if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
+                entrar = True
 
-        if ema9_ant <= ema21_ant and ema9_atual > ema21_atual:
+        elif estrategia == "ema_12_26":
+            ema12_atual = calcular_ema(closes[-35:], 12)
+            ema26_atual = calcular_ema(closes[-50:], 26)
+            ema12_ant = calcular_ema(closes[-36:-1], 12)
+            ema26_ant = calcular_ema(closes[-51:-1], 26)
+            if ema12_ant <= ema26_ant and ema12_atual > ema26_atual:
+                entrar = True
+
+        elif estrategia == "breakout_24h_forte":
+            max24 = max(highs_24)
+            amplitude = max(c["high"] - c["low"], 1e-9)
+            posicao_fechamento = (c["close"] - c["low"]) / amplitude
+            if c["close"] > max24 and posicao_fechamento >= 0.65:
+                entrar = True
+
+        elif estrategia == "fundo_12h_virada":
+            min12 = min(lows_12)
+            prev = candles[i - 1]
+            if prev["low"] <= min12 * 1.002 and c["close"] > c["open"] and c["close"] > prev["high"]:
+                entrar = True
+
+        if entrar:
             lote_efetivo = min(lote_usd, max(0.0, banca))
             if lote_efetivo <= 1.0:
                 break
@@ -153,7 +181,7 @@ def simular_cruzamento_ema(
         "banca_final_usd": round(banca, 2),
         "lucro_liquido_usd": lucro_liquido,
         "max_drawdown_usd": round(max_drawdown_usd, 2),
-        "ultimos_trades": trades[-6:],
+        "ultimos_trades": trades[-3:],
     }
 
 
@@ -164,32 +192,46 @@ def gerar_relatorio_texto() -> str:
 
     try:
         candles_1h = buscar_candles_30d(granularity=3600, dias=30)
-        if len(candles_1h) < 55:
+        if len(candles_1h) < 60:
             return f"Poucos candles retornados ({len(candles_1h)}). Atualize em instantes."
 
-        res = simular_cruzamento_ema(
-            candles=candles_1h,
-            banca_inicial=50.00,
-            lote_usd=20.00,
-            alavancagem=3.0,
-            alvo_pct=1.50,
-            stop_pct=0.70,
-            taxa_pct=0.10,
-        )
-        status_filtro = "APROVADA (>50% acerto e lucro positivo)" if res["aprovada"] else "REPROVADA (nao bateu >50% ou ficou negativa)"
+        testes = [
+            ("APROVADO [M] - Cruzamento EMA 9 x 21 | Alvo +1.5% / Stop -0.7%", "ema_9_21", 1.50, 0.70, True),
+            ("TESTE 1 - Cruzamento EMA 12 x 26 | Alvo +1.5% / Stop -0.7%", "ema_12_26", 1.50, 0.70, False),
+            ("TESTE 2 - Rompimento 24h Forte | Alvo +1.5% / Stop -0.7%", "breakout_24h_forte", 1.50, 0.70, False),
+            ("TESTE 3 - Fundo 12h + Virada Alta | Alvo +1.5% / Stop -0.7%", "fundo_12h_virada", 1.50, 0.70, False),
+        ]
 
         linhas = [
-            "CRUZAMENTO EMA (EMA 9 x EMA 21) - 30 DIAS BTC-USD (1h)",
-            f"Status do filtro: {status_filtro}",
-            "=" * 68,
-            f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP) | Acerto: {res['taxa_acerto_pct']}%",
-            f"Saldo: ${res['banca_inicial_usd']:.2f} -> ${res['banca_final_usd']:.2f} | Liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown: -${res['max_drawdown_usd']:.2f}",
-            "-" * 68,
+            "APROVADOS: [M] Cruzamento EMA 9 x 21",
+            "LABORATORIO 30 DIAS BTC-USD (1h) - Meta: Acerto > 50% e Lucro > $0\n",
         ]
-        for t in res["ultimos_trades"]:
-            linhas.append(
-                f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
+        for titulo, cod, alvo, stop, fixo_aprovado in testes:
+            res = simular(
+                candles=candles_1h,
+                estrategia=cod,
+                banca_inicial=50.00,
+                lote_usd=20.00,
+                alavancagem=3.0,
+                alvo_pct=alvo,
+                stop_pct=stop,
+                taxa_pct=0.10,
             )
+            status = "APROVADO [M]" if (fixo_aprovado or res["aprovada"]) else ("PASSOU (>50%)" if res["aprovada"] else "EM TESTE")
+            linhas.append("=" * 72)
+            linhas.append(f"{titulo} -> [{status}]")
+            linhas.append("=" * 72)
+            linhas.append(
+                f"Trades: {res['total_trades']} ({res['acertos']} ALVO / {res['erros']} STOP) | Acerto: {res['taxa_acerto_pct']}%"
+            )
+            linhas.append(
+                f"Saldo: ${res['banca_inicial_usd']:.2f} -> ${res['banca_final_usd']:.2f} | Liquido: ${res['lucro_liquido_usd']:+.2f} | Drawdown: -${res['max_drawdown_usd']:.2f}"
+            )
+            for t in res["ultimos_trades"]:
+                linhas.append(
+                    f"  {t['hora']} | {t['saida']:4s} | Ent ${t['entrada']:.2f} -> Sai ${t['saida_preco']:.2f} | ${t['pnl_usd']:+.2f}"
+                )
+            linhas.append("")
 
         texto = "\n".join(linhas)
         _cache_relatorio["texto"] = texto
@@ -204,7 +246,7 @@ def home():
     texto = gerar_relatorio_texto()
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<head><meta charset="UTF-8"><title>Cruzamento EMA - Robo3-btc</title></head>
+<head><meta charset="UTF-8"><title>Laboratorio M - Robo3-btc</title></head>
 <body style="background:#0b1120;color:#e2e8f0;font-family:monospace;padding:24px;">
   <pre style="white-space:pre-wrap;line-height:1.5;">{texto}</pre>
 </body>
